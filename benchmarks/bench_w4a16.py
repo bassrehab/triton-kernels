@@ -1,6 +1,6 @@
 """Benchmark W4A16 GEMM vs torch FP16 matmul.
 
-Shows the two things the design predicts (see _dev/kernel-roadmap/w4a16/design.md):
+Shows the two things the design predicts (see docs/w4a16.md):
   - a decode / small-batch speedup from 4x less weight traffic, and
   - achieved weight-stream bandwidth approaching the HBM peak in that regime,
     degrading to parity with FP16 by prefill.

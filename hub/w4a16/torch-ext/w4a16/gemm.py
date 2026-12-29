@@ -10,8 +10,8 @@ Triton implementation, validated on NVIDIA A100 (AMD MI300X validation pending).
 with x FP16 (M, K), W_q 4-bit packed (K // 8, N int32), and per-group scale /
 zero-point along K. Dequantization is fused into the matmul K-loop, so weights
 cross the memory bus at 4 bits and are expanded to FP16 on-chip only. This is a
-memory-bandwidth win in the decode / small-batch regime (see docs/w4a16.md and
-_dev/kernel-roadmap/w4a16/design.md for the roofline).
+memory-bandwidth win in the decode / small-batch regime (see docs/w4a16.md for the
+roofline).
 
 Weight format (matches reference/w4a16_reference.py):
   - values in [0, 15]; 8 nibbles packed per int32 along K -> packed (K // 8, N);
