@@ -36,11 +36,12 @@ Custom kernels help by:
 
 ## On the Hugging Face Kernel Hub
 
-Two kernels are published on the [Hugging Face Kernel Hub](https://huggingface.co/kernels)
+Three kernels are published on the [Hugging Face Kernel Hub](https://huggingface.co/kernels)
 as cross-platform universal (pure-Triton) kernels, loadable directly with no install:
 
 - **[bassrehab/moe-dispatch](https://huggingface.co/kernels/bassrehab/moe-dispatch)** - fused MoE dispatch (router + top-k gating + grouped expert GEMM), validated on NVIDIA A100 and AMD MI300X.
 - **[bassrehab/w4a16](https://huggingface.co/kernels/bassrehab/w4a16)** - 4-bit weight-only GEMM that beats cuBLAS FP16 in the decode regime (1.2-1.3x), validated on A100.
+- **[bassrehab/rope](https://huggingface.co/kernels/bassrehab/rope)** - fused RoPE + KV-cache append, 4.5-8.0x faster than the equivalent PyTorch ops, validated on A100.
 
 ```python
 from kernels import get_kernel
@@ -48,6 +49,7 @@ from kernels import get_kernel
 # trust_remote_code=True is required until the publisher is on the trusted list
 moe = get_kernel("bassrehab/moe-dispatch", version=1, trust_remote_code=True)
 w4a16 = get_kernel("bassrehab/w4a16", version=1, trust_remote_code=True)
+rope = get_kernel("bassrehab/rope", version=1, trust_remote_code=True)
 ```
 
 ## Installation
