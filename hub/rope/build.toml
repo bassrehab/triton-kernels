@@ -1,4 +1,4 @@
-# kernel-builder configuration for the fused RoPE + KV-cache append kernel (edition 5).
+# kernel-builder configuration for the fused RoPE + KV-cache append kernel (edition 6).
 #
 # Pure-Triton kernel: no C++/CUDA to compile. Declared as a torch-noarch (JIT) kernel
 # so one artifact runs on every Triton backend. Schema matches the moe-dispatch and
@@ -7,7 +7,7 @@
 [general]
 name = "rope"
 version = 1
-edition = 5
+edition = 6
 license = "MIT"
 backends = [
     "cuda",
