@@ -58,6 +58,13 @@ from triton_kernels.w4a16 import (
     pack_int4,
 )
 
+# RoPE (rotary position embedding), with fused KV-cache append
+from triton_kernels.rope import (
+    rope,
+    rope_kv_append,
+    rope_cos_sin,
+)
+
 __all__ = [
     # RMSNorm
     "rmsnorm",
@@ -93,4 +100,8 @@ __all__ = [
     "w4a16_gemm",
     "quantize_weight_int4_grouped",
     "pack_int4",
+    # RoPE
+    "rope",
+    "rope_kv_append",
+    "rope_cos_sin",
 ]

@@ -32,6 +32,7 @@ Custom kernels help by:
 | [`int8_gemm`](triton_kernels/quantized_matmul.py) | W8A16 quantized matrix multiply | ~1.0x (2x memory savings) |
 | [`fused_moe_forward`](triton_kernels/moe/fused_moe.py) | Fused MoE dispatch (router + experts) | **up to 9.1x** |
 | [`w4a16_gemm`](triton_kernels/w4a16.py) | W4A16 4-bit weight-only GEMM (GPTQ/AWQ) | **1.2-1.3x vs FP16 (decode)**, 4x less weight memory |
+| [`rope_kv_append`](triton_kernels/rope.py) | Fused RoPE + KV-cache append | **4.5-8.0x** (1.1-1.3x vs unfused Triton) |
 
 ## On the Hugging Face Kernel Hub
 
