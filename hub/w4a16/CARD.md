@@ -13,16 +13,17 @@ tags:
 
 A cross-platform, Triton-native **4-bit weight-only GEMM**: FP16 activations times INT4
 weights (GPTQ / AWQ style, group-wise scales), dequantized inside the kernel. The fast
-W4A16 kernels (Marlin, AWQ, exllama) are CUDA-only; this one is pure Triton and runs on
-NVIDIA (SM80/SM90) and AMD (MI300X) from a single universal build.
+W4A16 kernels (Marlin, AWQ, exllama) are CUDA-only; this one is pure Triton, shipped as a
+single universal build. Validated on NVIDIA A100; AMD MI300X validation is pending.
 
 ```
 y = x @ dequant(W_q)      # x FP16 (M,K), W_q INT4 packed (K//8, N), group-wise scale/zero
 ```
 
 It **beats cuBLAS FP16 across the decode regime** (~1.18-1.33x at batch size 1 on FFN and
-attention projections, via an autotuned split-K dispatch) and matches FP16 for larger
-batches, with a 4x weight-memory reduction.
+attention projections, via an autotuned split-K dispatch), with a 4x weight-memory
+reduction. It is a decode kernel: FP16 is faster at larger batches (0.47x at M=128 on a
+DeepSeek-V3.2 FFN projection).
 
 ## Usage
 
