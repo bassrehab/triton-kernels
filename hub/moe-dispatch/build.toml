@@ -1,4 +1,4 @@
-# kernel-builder configuration for the fused MoE dispatch kernel (edition 5).
+# kernel-builder configuration for the fused MoE dispatch kernel (edition 6).
 #
 # Pure-Triton kernel: no C++/CUDA to compile. Declared as a torch-noarch (JIT)
 # kernel so one artifact runs on every Triton backend. Schema mirrors the current
@@ -8,11 +8,15 @@
 # torch-noarch) instead of pinning an old release. The old pin cache-missed HF's
 # binary cache and rebuilt torch/LLVM/CUDA from source (hours); the current
 # toolchain's deps are prebuilt in the cache, so the build is fast.
+#
+# subhadipmitra@, 2026-12-30: the price of not pinning is that the builder moves. It
+# stopped accepting edition 5, so this is edition 6 now. Nothing else changes for a
+# torch-noarch kernel: the new build-layout setting defaults to what edition 5 did.
 
 [general]
 name = "moe-dispatch"
 version = 1
-edition = 5
+edition = 6
 license = "MIT"
 backends = [
     "cuda",
