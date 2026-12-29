@@ -9,6 +9,7 @@ Two layers:
         TRITON_INTERPRET=1 pytest tests/test_rope.py -v
 """
 import os
+from pathlib import Path
 
 import pytest
 import torch
@@ -58,6 +59,13 @@ def _inputs(T, HQ, HK, D, R, dtype=torch.float16):
 
 def _assert_close(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+
+def test_hub_copy_matches_source():
+    """hub/rope ships a copy of the kernel; a fix made in one place must reach the other."""
+    root = Path(__file__).resolve().parent.parent
+    hub_copy = root / "hub" / "rope" / "torch-ext" / "rope" / "kernel.py"
+    assert hub_copy.read_text() == (root / "triton_kernels" / "rope.py").read_text()
 
 
 class TestRopeReference:

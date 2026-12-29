@@ -155,7 +155,8 @@ fixed per-call costs: one launch and one output allocation fewer.
 multiplication, a different formula from the kernel's. It covers both conventions, GQA /
 MQA, partial rotary, head dims that are not powers of two, contiguous and paged caches,
 skipped slots, every autotune config, more than 65,535 tokens, and tensors past 2^31
-elements. All 40 tests pass on A100; 36 of them also run without a GPU.
+elements. Those 40 tests all pass on A100, and 36 of them also run without a GPU. One more
+test checks that the Hub copy of the kernel matches the source.
 
 ```bash
 pytest tests/test_rope.py -v                      # GPU
@@ -177,4 +178,4 @@ python benchmarks/roofline/rope_roofline.py --output docs/figures/rope_roofline.
 - **AMD MI300X**: the kernels compile for it, but have not run on the hardware.
 - **Multiple GPUs**: not tested with tensors on a GPU other than the current device.
 - **vLLM**: no comparison yet with its rotary + append path.
-- **Kernel Hub**: not packaged yet.
+- **Kernel Hub**: packaged in `hub/rope/`, not published yet.

@@ -1,0 +1,75 @@
+---
+license: mit
+tags:
+- kernel
+- triton
+- rope
+- kv-cache
+- llm-inference
+---
+
+# Fused RoPE + KV-cache append (Triton, universal)
+
+A cross-platform, Triton-native **rotary position embedding** kernel that also writes the
+KV cache. Every attention layer rotates Q and K by position and then stores K and V. Done
+as separate ops, rotated K is written to a temporary, read back, and written again into the
+cache. `rope_kv_append` does all of it in one launch.
+
+On an A100 it is **4.5-8.0x faster than the equivalent PyTorch ops** and 1.10-1.33x faster
+than an unfused Triton pipeline. At 16,384 tokens it moves data at 94-98% of the rate a
+plain memory copy reaches on the same card (Llama shapes).
+
+## Usage
+
+```python
+import torch
+from kernels import get_kernel
+
+# trust_remote_code=True is required until the publisher is on the trusted list.
+rope = get_kernel("bassrehab/rope", version=1, trust_remote_code=True)
+
+T, D = 16, 128                                                   # 16 tokens, head dim 128
+q = torch.randn(T, 32, D, device="cuda", dtype=torch.float16)    # (tokens, heads, head_dim)
+k = torch.randn(T, 8, D, device="cuda", dtype=torch.float16)     # GQA: fewer K/V heads
+v = torch.randn_like(k)
+k_cache = torch.zeros(1024, 8, D, device="cuda", dtype=torch.float16)
+v_cache = torch.zeros_like(k_cache)
+
+positions = torch.arange(T, device="cuda")
+cos, sin = rope.rope_cos_sin(positions, rotary_dim=D, base=500000.0)
+q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=positions)
+```
+
+## Public API
+
+| Symbol | Purpose |
+|--------|---------|
+| `rope(q, k, cos, sin, interleaved=False)` | Rotate Q and K in one launch. Returns `(q_rot, k_rot)`. |
+| `rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping, interleaved=False)` | Rotate Q and K, write rotated K and V into the caches in place. Returns `q_rot`. |
+| `rope_cos_sin(positions, rotary_dim, base=10000.0)` | Build the `(T, rotary_dim // 2)` rotation tables. |
+
+## Conventions and layouts
+
+- **Tensors** are `(tokens, heads, head_dim)`. K and V may have fewer heads than Q (GQA / MQA).
+- **Pairing**: `interleaved=False` pairs dim `i` with `i + R/2` (GPT-NeoX, Llama in Hugging
+  Face format). `interleaved=True` pairs `2i` with `2i + 1` (GPT-J, Llama in Meta format).
+  The wrong choice does not raise an error; the model runs and produces garbage.
+- **Partial rotary**: tables covering fewer dims than the head rotate only the first `R`
+  dims and copy the rest.
+- **Caches**: contiguous `(num_slots, kv_heads, D)` or paged
+  `(num_blocks, block_size, kv_heads, D)` with `slot = block_id * block_size + offset`.
+  Slots outside the cache are skipped; use `-1` for tokens that should not be cached.
+
+## Supported hardware
+
+| Backend | Status |
+|---------|--------|
+| NVIDIA A100 (SM80) | Correctness + benchmarks |
+| NVIDIA H100 (SM90) | Compiles; not benchmarked |
+| AMD MI300X (ROCm via Triton) | Compiles; pending correctness validation |
+
+## Status
+
+**Version 1.** Load with `version=1`. Correctness validated on A100 (40/40), including more
+than 65,535 tokens and tensors past 2^31 elements. Source, roofline analysis, and writeup:
+<https://github.com/bassrehab/triton-kernels>.
