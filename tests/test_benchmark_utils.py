@@ -7,14 +7,21 @@ import pytest
 
 
 def load_utils_module():
-    triton_stub = types.SimpleNamespace(testing=types.SimpleNamespace())
-    sys.modules.setdefault("triton", triton_stub)
-
-    module_path = Path(__file__).resolve().parents[1] / "benchmarks" / "utils.py"
-    spec = importlib.util.spec_from_file_location("benchmark_utils_module", module_path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
+    # subhadipmitra@, 2026-12-30: stand in for triton only when it is missing, and only
+    # while utils.py is imported. Leaving the stand-in in sys.modules made every later
+    # "import triton.language" in the same pytest session fail.
+    needs_stub = importlib.util.find_spec("triton") is None
+    if needs_stub:
+        sys.modules["triton"] = types.SimpleNamespace(testing=types.SimpleNamespace())
+    try:
+        module_path = Path(__file__).resolve().parents[1] / "benchmarks" / "utils.py"
+        spec = importlib.util.spec_from_file_location("benchmark_utils_module", module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+    finally:
+        if needs_stub:
+            del sys.modules["triton"]
     return module
 
 
