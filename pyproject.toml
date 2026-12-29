@@ -26,8 +26,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "torch>=2.0.0",
-    "triton>=2.1.0",
+    "torch>=2.1.0",
+    "triton>=3.0.0",
 ]
 
 [project.optional-dependencies]
