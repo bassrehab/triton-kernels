@@ -1,8 +1,8 @@
 """W4A16 GEMM - portable 4-bit weight-only quantized matmul (Triton, universal).
 
 FP16 activations x INT4 weights with per-group scale/zero, dequantized inside the
-kernel. Ships as a "universal" (torch-noarch) Kernel Hub build - one artifact that runs
-on NVIDIA (SM80/SM90) and AMD (MI300X). The kernel lives in gemm.py (a copy of
+kernel. Ships as a "universal" (torch-noarch) Kernel Hub build - one pure-Triton artifact,
+validated on NVIDIA A100 (AMD MI300X validation pending). The kernel lives in gemm.py (a copy of
 triton_kernels/w4a16.py from https://github.com/bassrehab/triton-kernels); the submodule
 is named gemm rather than w4a16 to avoid a name collision with this package.
 

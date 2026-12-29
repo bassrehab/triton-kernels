@@ -3,7 +3,7 @@ W4A16 GEMM: FP16 activations x 4-bit weight-only quantized weights, in Triton.
 
 The dominant LLM inference quantization in 2026 (GPTQ/AWQ) is 4-bit weight-only.
 The fast kernels for it (Marlin, AWQ, exllama) are CUDA-only. This is a portable
-Triton implementation that runs on NVIDIA and AMD (via the Triton backend).
+Triton implementation, validated on NVIDIA A100 (AMD MI300X validation pending).
 
     y = x @ dequant(W_q)
 
