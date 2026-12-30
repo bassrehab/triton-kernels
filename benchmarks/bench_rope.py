@@ -11,6 +11,7 @@ same call writing FP16 and against quantizing in PyTorch after an unfused `rope`
     python benchmarks/bench_rope.py
     python benchmarks/bench_rope.py --shapes llama3-8b --tokens 1,4096
     python benchmarks/bench_rope.py --coded
+    python benchmarks/bench_rope.py --banded        # K and V in different formats, with a banded 4-bit K
 """
 import argparse
 from typing import Dict, NamedTuple, Tuple
@@ -200,11 +201,46 @@ def bench_coded_case(T: int, HQ: int, HK: int, D: int, R: int, dev: str = "cuda"
     return out
 
 
+# (label, K bits, K band, V bits). The band is the number of K elements kept at 8 bits.
+MIXES = [("FP16", 0, 0, 0), ("K8 V4", 8, 0, 4), ("K4b64 V4", 4, 64, 4), ("K4b32 V4", 4, 32, 4), ("K4 V4", 4, 0, 4)]
+
+
+def bench_mixed_case(T: int, HQ: int, HK: int, D: int, R: int, dev: str = "cuda") -> Dict[str, float]:
+    """Time the append with K and V in different formats. Milliseconds by label."""
+    torch.manual_seed(0)
+    q = torch.randn(T, HQ, D, device=dev, dtype=torch.float16)
+    k = torch.randn(T, HK, D, device=dev, dtype=torch.float16)
+    v = torch.randn_like(k)
+    cos, sin = rope_cos_sin(torch.arange(T, device=dev), R)
+    slots = torch.randperm(T, device=dev)
+
+    def cache(bits: int, band: int = 0):
+        if bits == 0:
+            return torch.zeros_like(k), None
+        dtype = torch.int8 if bits == 8 or band else torch.uint8
+        width = band + (D - band) * bits // 8
+        return (torch.zeros(T, HK, width, device=dev, dtype=dtype),
+                torch.zeros(T, HK, 4 if band else 2, device=dev, dtype=torch.float16))
+
+    out: Dict[str, float] = {}
+    for label, k_bits, k_band, v_bits in MIXES:
+        # A band needs a fully rotated head at least twice as wide as the band.
+        if k_band and (R != D or D < 2 * k_band):
+            continue
+        (kc, kq), (vc, vq) = cache(k_bits, k_band), cache(v_bits)
+        fn = lambda: rope_kv_append(q, k, v, cos, sin, kc, vc, slots, k_qparams=kq, v_qparams=vq)   # noqa: E731
+        fn()
+        out[label] = triton.testing.do_bench(fn)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shapes", nargs="*", default=list(SHAPES), choices=list(SHAPES))
     ap.add_argument("--tokens", default=",".join(map(str, T_SWEEP)))
     ap.add_argument("--coded", action="store_true", help="time the append into 8-bit and 4-bit caches")
+    ap.add_argument("--banded", action="store_true",
+                    help="time the append with K and V in different formats, including a banded 4-bit K")
     args = ap.parse_args()
 
     specs = get_gpu_specs()
@@ -212,6 +248,20 @@ def main() -> None:
     ceiling = copy_bandwidth()
     print(f"{specs.name}  |  triton {triton.__version__}  |  FP16")
     print(f"peak {peak:.0f} GB/s, plain copy reaches {ceiling:.0f} GB/s ({100 * ceiling / peak:.0f}%)")
+    if args.banded:
+        for name in args.shapes:
+            HQ, HK, D, R = SHAPES[name]
+            labels = [m[0] for m in MIXES if not (m[2] and (R != D or D < 2 * m[2]))]
+            print(f"\n{name}  (q_heads={HQ}, kv_heads={HK}, head_dim={D}, rotary_dim={R})")
+            print(f"  {'T':>6} | " + " ".join(f"{label:>9}" for label in labels) + "  (ms)  | "
+                  + " ".join(f"{label:>9}" for label in labels[1:]) + "  (vs FP16)")
+            for T in (int(t) for t in args.tokens.split(",")):
+                ms = bench_mixed_case(T, HQ, HK, D, R)
+                print(f"  {T:>6} | " + " ".join(f"{ms[label]:>9.4f}" for label in labels) + "        | "
+                      + " ".join(f"{ms['FP16'] / ms[label]:>8.2f}x" for label in labels[1:]))
+        print("\nRatios are FP16 append time / coded append time, same kernel. K4b32 and K4b64 are 4-bit keys "
+              "with the 32 or 64 slowest-rotating elements kept at 8 bits.")
+        return
     if args.coded:
         for name in args.shapes:
             HQ, HK, D, R = SHAPES[name]

@@ -23,14 +23,20 @@ FlashAttention's CUDA kernel on GQA shapes, while reading a paged cache that Fla
 cannot read directly.
 
 The cache can also be stored as **8-bit or 4-bit codes**, and K and V can use different
-formats. **Use 8-bit K with 4-bit V**: 2.6x less memory than FP16, 1.17x faster on
-llama3-8b shapes with 8 sequences and 32k tokens, and within 2% of FP perplexity on the two
-small models measured. With K and V both at 4 bits the kernel is 1.33-1.47x faster than
-FP16 and the cache is 3.8x smaller, but **4-bit K costs accuracy**: 8% perplexity on one
-model, and the other stops working. See "What to expect from a coded cache" below.
+formats.
 
-Numbers for the 4-bit cache are from Triton 3.9.0 with PyTorch 2.16.0. The FP16 numbers are
-from Triton 3.0.0 with PyTorch 2.4.1; at long context they are the same on Triton 3.9.0.
+- **Use 8-bit K with 4-bit V**: 2.6x less memory than FP16, 1.19-1.32x faster with 8
+  sequences at 32k or more tokens, and within 2% of floating-point perplexity on the three
+  models measured.
+- **For less memory, use a banded 4-bit K** (`quantize_kv(k, bits=4, band=64)`), which
+  keeps the 64 slowest-rotating key elements at 8 bits: 3.0x less memory, 1.13-1.26x
+  faster, and the same accuracy. A band of 32 is 3.3x less memory and loses up to 3%.
+- **Plain 4-bit K is not safe.** It is the fastest (1.33-1.47x) and smallest (3.8x), costs
+  4-8% perplexity on two models, and the third stops working.
+
+See "What to expect from a coded cache" below. Numbers for coded caches are from Triton
+3.9.0 with PyTorch 2.16.0. The FP16 numbers are from Triton 3.0.0 with PyTorch 2.4.1; at
+long context they are the same on Triton 3.9.0.
 
 ## Usage
 
@@ -58,6 +64,11 @@ k_codes, k_qparams = attn.quantize_kv(k_cache, bits=8)     # int8  (blocks, bloc
 v_codes, v_qparams = attn.quantize_kv(v_cache, bits=4)     # uint8 (blocks, block_size, kv_heads, D // 2)
 out = attn.decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_len=1024,
                             k_qparams=k_qparams, v_qparams=v_qparams)
+
+# Smaller: 4-bit keys with their 64 slowest-rotating elements kept at 8 bits (head dim 128 or more).
+k_codes, k_qparams = attn.quantize_kv(k_cache, bits=4, band=64)   # int8 (..., 64 + (D - 64) // 2), qparams (..., 4)
+out = attn.decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_len=1024,
+                            k_qparams=k_qparams, v_qparams=v_qparams)
 ```
 
 [`bassrehab/rope`](https://huggingface.co/kernels/bassrehab/rope) writes this format directly:
@@ -69,7 +80,7 @@ as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
 | Symbol | Purpose |
 |--------|---------|
 | `decode_attention(q, k_cache, v_cache, block_table, seq_lens, scale=None, max_seq_len=None, num_splits=None, k_qparams=None, v_qparams=None)` | One query per sequence over that sequence's cache. Returns `(B, q_heads, D)`. |
-| `quantize_kv(cache, bits=4)` | Quantize a K or V cache to 8-bit or 4-bit codes. Returns `(codes, qparams)`. |
+| `quantize_kv(cache, bits=4, band=0, interleaved=False)` | Quantize a K or V cache to 8-bit or 4-bit codes. `band=32` or `64` keeps that many slow-rotating K elements at 8 bits. Returns `(codes, qparams)`. |
 
 ## Conventions and layouts
 
@@ -86,6 +97,10 @@ as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
   (4-bit, element `2i` in the low nibble of byte `i`). Each cached token of each head has its
   own range, `value = step * code + zero`, stored as `(step, zero)` in the qparams tensor.
   K and V can use different formats.
+- **Banded K**: `int8` with last dim `band + (D - band) // 2` and four qparams per token. The
+  band's 8-bit codes come first, then the other elements as 4-bit codes. Pass
+  `interleaved=True` to `quantize_kv` and `decode_attention` if the rotary embedding pairs
+  elements `(2i, 2i + 1)`; the default is `(i, i + D / 2)`, as in Hugging Face models.
 - The 8-bit format is linear integer codes, **not FP8**. The kernel cannot read an FP8 cache.
 
 ## What to expect from a coded cache
@@ -93,21 +108,34 @@ as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
 A coded cache saves memory more than time. It is bound by instructions per element, not by
 bandwidth: the 4-bit path reaches 36-39% of plain-copy bandwidth on its bytes.
 
-**Accuracy.** Perplexity on WikiText-2 against the same model in FP, with every attention
-layer reading K and V through the format (emulated in PyTorch, 1,024-token windows, 30,720
-scored tokens):
+**Accuracy.** Perplexity on WikiText-2 against the same model in floating point, with every
+attention layer reading K and V through the format (emulated in PyTorch, 1,024-token
+windows, 15,360-30,720 scored tokens):
 
-| K / V format | SmolLM2-135M | Qwen2.5-1.5B | K + V memory at D = 128 |
-|---|---|---|---|
-| 8-bit / 8-bit | 1.001x | 1.008x | 1.94x less |
-| 8-bit / 4-bit | 1.006x | 1.018x | 2.56x less |
-| 4-bit / 4-bit | 1.082x | 2,600x (broken) | 3.76x less |
+| K format | V format | SmolLM2-135M | Qwen2.5-1.5B | Llama-3.1-8B | K + V memory at D = 128 |
+|---|---|---|---|---|---|
+| 8-bit | 8-bit | 1.001x | 1.008x | 1.000x | 1.94x less |
+| 8-bit | 4-bit | 1.006x | 1.018x | 1.007x | 2.56x less |
+| 4-bit, band of 64 | 4-bit | head dim too small | 1.012x | 1.009x | 2.98x less |
+| 4-bit, band of 32 | 4-bit | 1.009x | 1.018x | 1.027x | 3.28x less |
+| 4-bit | 4-bit | 1.082x | 2,600x (broken) | 1.043x | 3.76x less |
 
-4-bit V costs about 1%. 4-bit K is not safe with one range per token: on Qwen2.5-1.5B the
-first layer's keys are about 40 times larger than those of later layers, and quantizing
-them to 4 bits scrambles that layer's attention. Qwen2.5-1.5B gives the same picture in
-4,096-token windows. This is two small models and one metric; no Llama-3-class model was
-measured. Details:
+Most of a key is the same for every token, and with one range per row that fixed part sets
+the step. On Qwen2.5-1.5B the first layer's keys are about 40 times larger than those of
+later layers and almost entirely fixed, in the slowest-rotating elements; plain 4-bit codes
+scramble that layer's attention. The band takes those elements out of the 4-bit range.
+
+**Speed** (A100, Triton 3.9.0, speedup over FP16 at 32k or more tokens):
+
+| K format (V 4-bit) | 8 sequences | 1 sequence, GQA shapes |
+|---|---|---|
+| 8-bit | 1.19-1.32x | 1.03-1.06x |
+| 4-bit, band of 64 | 1.13-1.26x | 0.88-0.93x |
+| 4-bit, band of 32 | 1.11-1.23x | 0.81-0.90x |
+| 4-bit | 1.33-1.47x | 1.01-1.05x |
+
+A banded K is slower than FP16 with one sequence on GQA shapes, and on Triton 3.0.0 it is
+no faster than FP16 with eight. It buys memory, not speed. This is three models and one metric. Details:
 <https://github.com/bassrehab/triton-kernels/blob/main/docs/decode_attention.md#accuracy-on-a-model>.
 
 ## Supported hardware
@@ -120,6 +148,6 @@ measured. Details:
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100 (73/73) on Triton 3.0.0
+**Version 1.** Load with `version=1`. Correctness validated on A100 (127/127) on Triton 3.0.0
 and on Triton 3.9.0, including BF16, a 100,000-token context and a cache past 2^31 elements. Source, roofline analysis, and
 writeup: <https://github.com/bassrehab/triton-kernels>.
