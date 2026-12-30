@@ -65,6 +65,8 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
   (gpt-neox-20b), the 4-bit append runs at about half the speed of the FP16 one.
 - Half-split pairing needs a rotary dim that is a multiple of 4 for a 4-bit K cache.
 - The 8-bit format is linear integer codes, not FP8.
+- Prefer 8-bit K with 4-bit V. 4-bit K costs accuracy: see the
+  [decode-attention card](https://huggingface.co/bassrehab/decode-attention).
 
 ## Public API
 

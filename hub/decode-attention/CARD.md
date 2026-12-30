@@ -22,9 +22,12 @@ memory copy. It is 1.1-3.8x faster than the best PyTorch formulation and within 
 FlashAttention's CUDA kernel on GQA shapes, while reading a paged cache that FlashAttention
 cannot read directly.
 
-The cache can also be stored as **8-bit or 4-bit codes**: 1.9x or 3.8x less memory. With 8
-sequences and 32k or more tokens a 4-bit cache is 1.33-1.47x faster than FP16; with one
-sequence it is about level on GQA shapes.
+The cache can also be stored as **8-bit or 4-bit codes**, and K and V can use different
+formats. **Use 8-bit K with 4-bit V**: 2.6x less memory than FP16, 1.17x faster on
+llama3-8b shapes with 8 sequences and 32k tokens, and within 2% of FP perplexity on the two
+small models measured. With K and V both at 4 bits the kernel is 1.33-1.47x faster than
+FP16 and the cache is 3.8x smaller, but **4-bit K costs accuracy**: 8% perplexity on one
+model, and the other stops working. See "What to expect from a coded cache" below.
 
 Numbers for the 4-bit cache are from Triton 3.9.0 with PyTorch 2.16.0. The FP16 numbers are
 from Triton 3.0.0 with PyTorch 2.4.1; at long context they are the same on Triton 3.9.0.
@@ -48,11 +51,11 @@ seq_lens = torch.tensor([1000, 37, 512, 1024], device="cuda")
 out = attn.decode_attention(q, k_cache, v_cache, block_table, seq_lens, max_seq_len=1024)   # (B, 32, D)
 ```
 
-A 4-bit cache:
+A coded cache, with 8-bit K and 4-bit V:
 
 ```python
-k_codes, k_qparams = attn.quantize_kv(k_cache, bits=4)     # uint8 (blocks, block_size, kv_heads, D // 2)
-v_codes, v_qparams = attn.quantize_kv(v_cache, bits=4)
+k_codes, k_qparams = attn.quantize_kv(k_cache, bits=8)     # int8  (blocks, block_size, kv_heads, D)
+v_codes, v_qparams = attn.quantize_kv(v_cache, bits=4)     # uint8 (blocks, block_size, kv_heads, D // 2)
 out = attn.decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_len=1024,
                             k_qparams=k_qparams, v_qparams=v_qparams)
 ```
@@ -88,9 +91,24 @@ as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
 ## What to expect from a coded cache
 
 A coded cache saves memory more than time. It is bound by instructions per element, not by
-bandwidth: the 4-bit path reaches 36-39% of plain-copy bandwidth on its bytes. The
-tests show the kernel computes attention over the dequantized values; what 4 bits per
-element does to a model's output is not evaluated here.
+bandwidth: the 4-bit path reaches 36-39% of plain-copy bandwidth on its bytes.
+
+**Accuracy.** Perplexity on WikiText-2 against the same model in FP, with every attention
+layer reading K and V through the format (emulated in PyTorch, 1,024-token windows, 30,720
+scored tokens):
+
+| K / V format | SmolLM2-135M | Qwen2.5-1.5B | K + V memory at D = 128 |
+|---|---|---|---|
+| 8-bit / 8-bit | 1.001x | 1.008x | 1.94x less |
+| 8-bit / 4-bit | 1.006x | 1.018x | 2.56x less |
+| 4-bit / 4-bit | 1.082x | 2,600x (broken) | 3.76x less |
+
+4-bit V costs about 1%. 4-bit K is not safe with one range per token: on Qwen2.5-1.5B the
+first layer's keys are about 40 times larger than those of later layers, and quantizing
+them to 4 bits scrambles that layer's attention. Qwen2.5-1.5B gives the same picture in
+4,096-token windows. This is two small models and one metric; no Llama-3-class model was
+measured. Details:
+<https://github.com/bassrehab/triton-kernels/blob/main/docs/decode_attention.md#accuracy-on-a-model>.
 
 ## Supported hardware
 

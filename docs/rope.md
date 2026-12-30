@@ -273,4 +273,6 @@ python benchmarks/roofline/rope_roofline.py --output docs/figures/rope_roofline.
 - **vLLM**: no comparison yet with its rotary + append path.
 - **Quantized append on partial-rotary shapes**: about half the speed of the FP16 append
   when the unrotated tail is not a power of two wide, as on gpt-neox-20b.
-- **Accuracy of the quantized cache on a model** is not measured here.
+- **Accuracy of the quantized cache**: 4-bit V and 8-bit K cost 1-2% perplexity on the two
+  small models measured; 4-bit K costs much more. See
+  [decode_attention.md](decode_attention.md#accuracy-on-a-model).

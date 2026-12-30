@@ -19,6 +19,10 @@ more tokens a 4-bit cache is 1.33-1.47x faster than FP16 on Triton 3.9.0 (1.12-1
 Triton 3.0.0); with one sequence it is about level on GQA shapes. It stays well short of
 its own bandwidth bound: see [Quantized KV cache](#quantized-kv-cache-8-bit-and-4-bit).
 
+**4 bits is safe for V, not for K.** On the two models measured, 8-bit K with 4-bit V moves
+perplexity by 1-2%. 4-bit K costs 8% on one model and breaks the other. See
+[Accuracy on a model](#accuracy-on-a-model) before choosing a format.
+
 Everything here was measured on two software stacks, and each number says which:
 Triton 3.0.0 with PyTorch 2.4.1, and Triton 3.9.0 with PyTorch 2.16.0, which is what
 `pip install torch` gave in December 2026. See [Triton versions](#triton-versions).
@@ -166,8 +170,9 @@ tokens one sequence reaches 67-68% of peak on the GQA shapes and 82% without GQA
 ```python
 from triton_kernels import decode_attention, quantize_kv
 
-k_codes, k_qparams = quantize_kv(k_cache, bits=4)     # uint8 (blocks, block_size, kv_heads, D // 2)
-v_codes, v_qparams = quantize_kv(v_cache, bits=4)     # qparams: (blocks, block_size, kv_heads, 2)
+k_codes, k_qparams = quantize_kv(k_cache, bits=8)     # int8  (blocks, block_size, kv_heads, D)
+v_codes, v_qparams = quantize_kv(v_cache, bits=4)     # uint8 (blocks, block_size, kv_heads, D // 2)
+                                                      # qparams: (blocks, block_size, kv_heads, 2)
 out = decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_len=1024,
                        k_qparams=k_qparams, v_qparams=v_qparams)
 ```
@@ -187,6 +192,47 @@ K and V can use different formats, and either can stay in FP16.
 
 The 8-bit format is linear integer codes, not FP8. The kernel cannot read an FP8 cache, and
 nothing here is a comparison with one. Triton does not compile the FP8 E4M3 type for A100.
+
+### Accuracy on a model
+
+Teacher-forced perplexity on the WikiText-2 test set, in 1,024-token windows with the
+second half of each window scored (30,720 scored tokens). Every attention layer reads K and
+V after a round trip through the format, with K quantized after the rotary embedding, as
+`rope_kv_append` stores it. The round trip is the PyTorch reference of the format
+(`quantize_kv_reference`, `dequantize_kv_reference`) inside a Hugging Face model in FP32 on
+a laptop. The Triton kernel is not in this loop; the tests bound its own error separately.
+
+| K / V format | SmolLM2-135M (9 / 3 heads, D = 64) | Qwen2.5-1.5B (12 / 2 heads, D = 128) | K + V memory at D = 128 |
+|---|---|---|---|
+| FP | perplexity 14.01 | perplexity 8.43 | 1x |
+| 8-bit / 8-bit | 1.001x | 1.008x | 1.94x less |
+| FP / 4-bit | 1.006x | 1.009x | |
+| 8-bit / 4-bit | 1.006x | 1.018x | 2.56x less |
+| 4-bit / FP | 1.075x | 2,700x (broken) | |
+| 4-bit / 4-bit | 1.082x | 2,600x (broken) | 3.76x less |
+
+- **Use 8-bit K with 4-bit V.** It is within 2% of FP perplexity on both models, takes 2.56x
+  less memory than FP16, and on llama3-8b shapes with 8 sequences and 32,768 tokens runs
+  1.17x faster than FP16 (A100, Triton 3.9.0).
+- **4-bit V is cheap.** About 1% on both models.
+- **4-bit K is not safe with one range per token.** SmolLM2-135M loses 8%. Qwen2.5-1.5B
+  stops working: its next token agrees with the FP model 0.4% of the time.
+- **One layer breaks Qwen2.5-1.5B.** Its first layer's keys have a norm near 740, against
+  16-20 in the middle and last layers, so the same relative error is a far larger absolute
+  error in the attention scores. With 4-bit K in any one other layer, perplexity moves by
+  about 3% at most (one window). With the first layer's K at 8 bits and the rest at 4,
+  perplexity is 1.20x; with the first two layers at 8 bits, 1.12x (10,240 scored tokens).
+  Each layer has its own cache tensors, so mixing formats by layer needs no kernel change,
+  but it does not recover all of the loss.
+
+The speedups quoted for "a 4-bit cache" on this page are for K and V both at 4 bits. They
+measure the kernel, not a configuration to deploy as it is.
+
+**Longer context does not change it.** Qwen2.5-1.5B in 4,096-token windows (24,576 scored
+tokens): 8-bit / 8-bit 1.008x, 8-bit / 4-bit 1.017x, and 4-bit K broken as before.
+
+This is two small models and one metric. Nothing here says how a Llama-3-class model
+behaves.
 
 ### How it works
 
@@ -339,9 +385,12 @@ The FlashAttention column needs `pip install flash-attn`; without it the column 
 - **Coded caches are instruction-bound.** A 4-bit cache runs at about a third of its
   bandwidth bound. The gap is the byte gather for V described above.
 - **No FP8.** The 8-bit format is linear integer codes.
-- **Accuracy is not measured on a model.** The tests show the kernel computes attention over
-  the dequantized values. What 4 bits per element with a per-token range does to a model's
-  output is a property of that scheme and has not been evaluated here.
+- **4-bit K loses accuracy.** One range per token is too coarse for keys: see
+  [Accuracy on a model](#accuracy-on-a-model). A finer range (per group of elements, or a
+  fixed scale per element folded into the query) is not built.
+- **Accuracy is measured on two small models only**, by emulating the format in PyTorch at
+  contexts of 1,024 and 4,096 tokens. No Llama-3-class model, no context past 4,096 tokens,
+  no task metric.
 - **Writing a coded cache**: `rope_kv_append` writes this format directly, bit for bit
   what `quantize_kv` gives on an FP16 cache. See [rope.md](rope.md#writing-a-quantized-cache).
 - **Tuning noise with one sequence.** In one run the autotuner picked a config that took
