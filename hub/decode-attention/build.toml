@@ -1,0 +1,20 @@
+# kernel-builder configuration for decode attention over a paged KV cache (edition 6).
+#
+# Pure-Triton kernel: no C++/CUDA to compile. Declared as a torch-noarch (JIT) kernel
+# so one artifact runs on every Triton backend. Schema matches the rope, moe-dispatch and
+# w4a16 packages.
+
+[general]
+name = "decode-attention"
+version = 1
+edition = 6
+license = "MIT"
+backends = [
+    "cuda",
+    "rocm",
+]
+
+[general.hub]
+repo-id = "bassrehab/decode-attention"
+
+[torch-noarch]

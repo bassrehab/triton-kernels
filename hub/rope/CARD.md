@@ -59,10 +59,14 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
   of byte `i`. K and V can use different formats.
 - Each token of each head gets its own range: `value = step * code + zero`, with `step` and
   `zero` stored in the qparams tensor.
-- On A100, with Llama shapes and 1,024 tokens or more, this takes 0.91-1.14x the time of the
-  FP16 append, and is 5-47x faster than quantizing the appended tokens in PyTorch.
+- On A100 with Triton 3.9.0, with Llama shapes and 1,024 tokens or more, this is 0.94-1.16x
+  the speed of the FP16 append, and 5-27x faster than quantizing the appended tokens in
+  PyTorch. With a partial-rotary model whose unrotated tail is not a power of two wide
+  (gpt-neox-20b), the 4-bit append runs at about half the speed of the FP16 one.
 - Half-split pairing needs a rotary dim that is a multiple of 4 for a 4-bit K cache.
 - The 8-bit format is linear integer codes, not FP8.
+- Prefer 8-bit K with 4-bit V. 4-bit K costs accuracy: see the
+  [decode-attention card](https://huggingface.co/bassrehab/decode-attention).
 
 ## Public API
 
@@ -94,7 +98,8 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100 (87/87), including more
+**Version 1.** Load with `version=1`. Correctness validated on A100 (88/88) on Triton 3.0.0
+and on Triton 3.9.0, including more
 than 65,535 tokens and tensors past 2^31 elements. The quantized append adds two optional
 arguments; existing calls are unchanged. Source, roofline analysis, and writeup:
 <https://github.com/bassrehab/triton-kernels>.

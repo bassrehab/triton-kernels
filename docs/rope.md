@@ -119,8 +119,8 @@ Getting there took three decisions:
 
 ### Cost of quantizing on append
 
-A100-SXM4-80GB, Triton 3.0.0, random slots. Ratios are FP16 append time divided by coded
-append time, same kernel. "PyTorch" is `rope` (the Triton kernel), then `quantize_kv` and
+A100-SXM4-80GB, Triton 3.0.0 with PyTorch 2.4.1, random slots. Ratios are FP16 append time
+divided by coded append time, same kernel. "PyTorch" is `rope` (the Triton kernel), then `quantize_kv` and
 `index_copy_` for the appended tokens.
 
 | Shape (Q / KV heads) | Tokens | FP16 | 8-bit | 4-bit | 8-bit vs FP16 | 4-bit vs FP16 | 4-bit vs PyTorch |
@@ -135,13 +135,32 @@ append time, same kernel. "PyTorch" is `rope` (the Triton kernel), then `quantiz
   costs, 0.91-1.14x. At 16,384 tokens it is slightly faster, because fewer bytes are written.
 - **Against quantizing in PyTorch**: 5-47x faster across all 24 points.
 - **gpt-neox-20b** is the exception: 0.52-0.65x of the FP16 append at 1,024 tokens and
-  above. Its head dim of 96 and rotary dim of 24 leave every tile partly masked. The cause
-  was not isolated.
+  above. See below.
 - **Below 1,024 tokens** the call is launch-bound and the timings are noisy. A single
   token takes about 9-10 microseconds in FP16 and 11-16 in codes.
 
 Two passes agree within 2% at 1,024 tokens and above. The FP16 append is unchanged: at
 those sizes it is within 2.5% of the earlier run.
+
+**On Triton 3.9.0 with PyTorch 2.16.0** the picture at 1,024 tokens and above is the same:
+0.94-1.16x on the Llama shapes, the FP16 append within 2.2% of its Triton 3.0.0 time, and
+5-27x over quantizing in PyTorch. Launch-bound calls are slower there: a single token takes
+14-17 microseconds in FP16 and 23-29 in codes.
+
+**The slow case is a rotary tail that does not fill its tile.** Partial-rotary models copy
+the unrotated dims as a "tail". At 16,384 tokens with 64 Q and 64 KV heads:
+
+| Head dim, rotary dim | Tail | 8-bit vs FP16 | 4-bit vs FP16 | 8-bit, Triton 3.9.0 | 4-bit, Triton 3.9.0 |
+|---|---|---|---|---|---|
+| 96, 24 (gpt-neox-20b) | 72 of a 128-wide tile | 0.61x | 0.51x | 1.00x | 0.53x |
+| 128, 32 | 96 of a 128-wide tile | 0.76x | 0.65x | 1.14x | 0.69x |
+| 128, 64 | 64, fills its tile | 1.08x | 0.96x | 1.17x | 1.15x |
+| 96, 96 | none | 1.04x | 0.86x | 1.07x | 0.90x |
+| 128, 128 | none | 1.15x | 1.11x | 1.16x | 1.13x |
+
+A tail that is a power of two wide costs nothing extra. One that is not is slow in both
+formats on Triton 3.0.0, and only in 4 bits on Triton 3.9.0. Splitting such a tail into
+power-of-two pieces would be the fix; it is not done.
 
 ## Benchmark results
 
@@ -228,9 +247,8 @@ reading the same cache back through `decode_attention`. Rows chosen to stress it
 included: all-positive rows next to masked padding, rows a few FP16 subnormals wide, and
 rows whose step rounds to zero.
 
-87 tests pass on A100, and 80 of them also run without a GPU. An 88th, the 8-bit form of
-the 70,000-token bit-exact test, was added after that run; its comparison passed on A100 as
-a script.
+All 88 tests pass on A100, on Triton 3.0.0 with PyTorch 2.4.1 and on Triton 3.9.0 with
+PyTorch 2.4.1 and 2.16.0. 80 of them also run without a GPU.
 
 ```bash
 pytest tests/test_rope.py -v                      # GPU
@@ -253,6 +271,8 @@ python benchmarks/roofline/rope_roofline.py --output docs/figures/rope_roofline.
 - **AMD MI300X**: the kernels compile for it, but have not run on the hardware.
 - **Multiple GPUs**: not tested with tensors on a GPU other than the current device.
 - **vLLM**: no comparison yet with its rotary + append path.
-- **Quantized append on partial-rotary shapes**: 0.52-0.65x of the FP16 append on
-  gpt-neox-20b; not yet understood.
-- **Accuracy of the quantized cache on a model** is not measured here.
+- **Quantized append on partial-rotary shapes**: about half the speed of the FP16 append
+  when the unrotated tail is not a power of two wide, as on gpt-neox-20b.
+- **Accuracy of the quantized cache**: 4-bit V and 8-bit K cost 1-2% perplexity on the two
+  small models measured; 4-bit K costs much more. See
+  [decode_attention.md](decode_attention.md#accuracy-on-a-model).
