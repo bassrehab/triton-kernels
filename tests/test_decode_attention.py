@@ -8,6 +8,7 @@ Two layers:
         TRITON_INTERPRET=1 pytest tests/test_decode_attention.py -v
 """
 import os
+from pathlib import Path
 
 import pytest
 import torch
@@ -68,6 +69,13 @@ def _coded(cache, bits):
         return cache, None, cache
     codes, qparams = quantize_kv_reference(cache, bits)
     return codes, qparams, dequantize_kv_reference(codes, qparams, bits)
+
+
+def test_hub_copy_matches_source():
+    """hub/decode-attention ships a copy of the kernel; a fix made in one place must reach the other."""
+    root = Path(__file__).resolve().parent.parent
+    hub_copy = root / "hub" / "decode-attention" / "torch-ext" / "decode_attention" / "kernel.py"
+    assert hub_copy.read_text() == (root / "triton_kernels" / "decode_attention.py").read_text()
 
 
 class TestDecodeAttentionReference:
