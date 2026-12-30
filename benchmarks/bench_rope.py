@@ -5,11 +5,15 @@ Two comparisons, because they answer different questions:
   - vs unfused Triton (`rope`, then a Triton kernel that copies K and V into the cache):
     how much of that comes from fusion, as opposed to just using Triton.
 
+`--coded` times `rope_kv_append` writing the cache as 8-bit or 4-bit codes, against the
+same call writing FP16 and against quantizing in PyTorch after an unfused `rope`.
+
     python benchmarks/bench_rope.py
     python benchmarks/bench_rope.py --shapes llama3-8b --tokens 1,4096
+    python benchmarks/bench_rope.py --coded
 """
 import argparse
-from typing import NamedTuple, Tuple
+from typing import Dict, NamedTuple, Tuple
 
 import torch
 import triton
@@ -17,6 +21,7 @@ import triton.language as tl
 import triton.testing
 
 from benchmarks.utils import get_gpu_specs
+from triton_kernels.decode_attention import quantize_kv
 from triton_kernels.rope import rope, rope_cos_sin, rope_kv_append
 
 # (num_q_heads, num_kv_heads, head_dim, rotary_dim)
@@ -146,10 +151,60 @@ def bench_case(T: int, HQ: int, HK: int, D: int, R: int, dev: str = "cuda") -> d
     return out
 
 
+QPARAM_BYTES = 4                    # FP16 step and zero per cached token and KV head
+
+
+def coded_traffic(T: int, HQ: int, HK: int, D: int, R: int, bits: int) -> int:
+    """Bytes moved by one append: Q, K, V and the tables in; rotated Q and the cache rows out."""
+    row = D * 2 if bits == 0 else D * bits // 8 + QPARAM_BYTES
+    return 2 * T * HQ * D * 2 + 2 * T * HK * D * 2 + T * R * 4 + 2 * T * HK * row
+
+
+def bench_coded_case(T: int, HQ: int, HK: int, D: int, R: int, dev: str = "cuda") -> Dict[str, float]:
+    """Time the append for each cache format, and the PyTorch way to get a 4-bit cache. Milliseconds."""
+    torch.manual_seed(0)
+    q = torch.randn(T, HQ, D, device=dev, dtype=torch.float16)
+    k = torch.randn(T, HK, D, device=dev, dtype=torch.float16)
+    v = torch.randn_like(k)
+    cos, sin = rope_cos_sin(torch.arange(T, device=dev), R)
+    slots = torch.randperm(T, device=dev)
+
+    def caches(bits: int):
+        if bits == 0:
+            return torch.zeros_like(k), torch.zeros_like(v), None, None
+        dtype, width = (torch.int8, D) if bits == 8 else (torch.uint8, D // 2)
+        codes = lambda: torch.zeros(T, HK, width, device=dev, dtype=dtype)                 # noqa: E731
+        qparams = lambda: torch.zeros(T, HK, 2, device=dev, dtype=torch.float16)           # noqa: E731
+        return codes(), codes(), qparams(), qparams()
+
+    out: Dict[str, float] = {}
+    for bits, name in ((0, "fp16"), (8, "8bit"), (4, "4bit")):
+        kc, vc, kq, vq = caches(bits)
+        fn = lambda: rope_kv_append(q, k, v, cos, sin, kc, vc, slots, k_qparams=kq, v_qparams=vq)   # noqa: E731
+        fn()
+        out[name] = triton.testing.do_bench(fn)
+
+    # subhadipmitra@, 2026-12-30: the alternative without this kernel. `rope` is still the
+    # Triton kernel, so the difference is only the quantizing and the cache write.
+    kc, vc, kq, vq = caches(4)
+
+    def torch_quantize():
+        _, k_rot = rope(q, k, cos, sin)
+        for rows, cache, qparams in ((k_rot, kc, kq), (v, vc, vq)):
+            codes, qp = quantize_kv(rows, 4)
+            cache.index_copy_(0, slots, codes)
+            qparams.index_copy_(0, slots, qp)
+
+    torch_quantize()
+    out["torch_4bit"] = triton.testing.do_bench(torch_quantize)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shapes", nargs="*", default=list(SHAPES), choices=list(SHAPES))
     ap.add_argument("--tokens", default=",".join(map(str, T_SWEEP)))
+    ap.add_argument("--coded", action="store_true", help="time the append into 8-bit and 4-bit caches")
     args = ap.parse_args()
 
     specs = get_gpu_specs()
@@ -157,6 +212,23 @@ def main() -> None:
     ceiling = copy_bandwidth()
     print(f"{specs.name}  |  triton {triton.__version__}  |  FP16")
     print(f"peak {peak:.0f} GB/s, plain copy reaches {ceiling:.0f} GB/s ({100 * ceiling / peak:.0f}%)")
+    if args.coded:
+        for name in args.shapes:
+            HQ, HK, D, R = SHAPES[name]
+            print(f"\n{name}  (q_heads={HQ}, kv_heads={HK}, head_dim={D}, rotary_dim={R})")
+            print(f"  {'T':>6} | {'FP16(ms)':>9} {'8-bit(ms)':>10} {'4-bit(ms)':>10} | {'8-bit':>6} {'4-bit':>6} | "
+                  f"{'torch 4-bit':>11} {'speedup':>8} | {'%peak FP16':>10} {'8-bit':>6} {'4-bit':>6}")
+            for T in (int(t) for t in args.tokens.split(",")):
+                ms = bench_coded_case(T, HQ, HK, D, R)
+                pk = {n: 100.0 * coded_traffic(T, HQ, HK, D, R, b) / (ms[n] * 1e-3) / 1e9 / peak
+                      for n, b in (("fp16", 0), ("8bit", 8), ("4bit", 4))}
+                print(f"  {T:>6} | {ms['fp16']:>9.4f} {ms['8bit']:>10.4f} {ms['4bit']:>10.4f} | "
+                      f"{ms['fp16'] / ms['8bit']:>5.2f}x {ms['fp16'] / ms['4bit']:>5.2f}x | "
+                      f"{ms['torch_4bit']:>11.4f} {ms['torch_4bit'] / ms['4bit']:>7.2f}x | "
+                      f"{pk['fp16']:>9.0f}% {pk['8bit']:>5.0f}% {pk['4bit']:>5.0f}%")
+        print("\n8-bit and 4-bit columns: FP16 append time / coded append time, same kernel. torch 4-bit: "
+              "rope (Triton), then quantize_kv and index_copy_ in PyTorch. %peak counts the bytes each format moves.")
+        return
     for name in args.shapes:
         HQ, HK, D, R = SHAPES[name]
         print(f"\n{name}  (q_heads={HQ}, kv_heads={HK}, head_dim={D}, rotary_dim={R})")

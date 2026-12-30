@@ -14,7 +14,7 @@ rate a plain memory copy reaches on the same card.
 | Function | What it does |
 |---|---|
 | `rope(q, k, cos, sin)` | Rotate Q and K in one launch |
-| `rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping)` | Rotate Q and K, write K and V into the cache in place |
+| `rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping)` | Rotate Q and K, write K and V into the cache in place, in FP16 or as 8-bit / 4-bit codes |
 | `rope_cos_sin(positions, rotary_dim, base)` | Build the rotation tables (plain PyTorch) |
 
 ```python
@@ -77,6 +77,71 @@ memory with the caches; the call raises if they do.
    consecutive programs no longer touch neighbouring memory.
 7. **64-bit offsets.** `token * stride` passes 2^31 once a tensor holds 2^31 elements (4 GB
    in FP16). A 32-bit product wraps and writes outside the output.
+
+## Writing a quantized cache
+
+`rope_kv_append` can write K and V as 8-bit or 4-bit codes, the format `decode_attention`
+reads, so the cache never holds them at full precision. Pass caches of codes and a tensor
+for the step and zero of each cached token:
+
+```python
+num_slots, kv_heads = 1024, 8
+k_cache = torch.zeros(num_slots, kv_heads, D // 2, device="cuda", dtype=torch.uint8)    # 4-bit
+v_cache = torch.zeros_like(k_cache)
+k_qparams = torch.zeros(num_slots, kv_heads, 2, device="cuda", dtype=torch.float16)
+v_qparams = torch.zeros_like(k_qparams)
+
+q_rot = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=positions,
+                       k_qparams=k_qparams, v_qparams=v_qparams)
+```
+
+An `int8` cache with last dim `D` is written as 8-bit codes, a `uint8` cache with last dim
+`D // 2` as 4-bit codes, and a floating-point cache as before. K and V can differ. Each
+token of each head gets its own range, `value = step * code + zero`; see
+[decode_attention.md](decode_attention.md#format) for the format.
+
+**The result is the same bytes as appending in FP16 and quantizing the cache afterwards**
+with `quantize_kv`. On A100 that held with zero differences, in codes and in step and zero,
+across 16 comparisons of up to 10 million elements each.
+
+Getting there took three decisions:
+
+1. **Rotated values are rounded to the input dtype before they are quantized.** Those are
+   the values an FP16 cache would have held.
+2. **The step is the range times a constant, and codes use an exactly rounded division.**
+   On NVIDIA, Triton compiles `/` to a fast division that can be off in the last bit. With
+   it, about 1 8-bit code in 20,000 was one off. With an exact division everywhere, 1 row in
+   200 had a different 8-bit zero, because PyTorch does not compute `x / 255` as an exactly
+   rounded division either. A multiplication by a constant is the same everywhere.
+3. **4-bit codes are packed half by half.** Half-split pairing keeps each rotated half in
+   its own tile, so a rotary dim must be a multiple of 4 for the halves to fill whole
+   bytes. With interleaved pairing a rotation pair is exactly one byte.
+
+### Cost of quantizing on append
+
+A100-SXM4-80GB, Triton 3.0.0, random slots. Ratios are FP16 append time divided by coded
+append time, same kernel. "PyTorch" is `rope` (the Triton kernel), then `quantize_kv` and
+`index_copy_` for the appended tokens.
+
+| Shape (Q / KV heads) | Tokens | FP16 | 8-bit | 4-bit | 8-bit vs FP16 | 4-bit vs FP16 | 4-bit vs PyTorch |
+|---|---|---|---|---|---|---|---|
+| llama3-8b (32 / 8) | 1,024 | 0.026 ms | 0.028 ms | 0.029 ms | 0.93x | 0.91x | 20.0x |
+| llama3-8b (32 / 8) | 16,384 | 0.249 ms | 0.238 ms | 0.235 ms | 1.05x | 1.06x | 8.4x |
+| llama3-70b (64 / 8) | 16,384 | 0.402 ms | 0.386 ms | 0.381 ms | 1.04x | 1.05x | 5.5x |
+| llama2-7b (32 / 32) | 16,384 | 0.489 ms | 0.429 ms | 0.444 ms | 1.14x | 1.10x | 15.4x |
+| gpt-neox-20b (64 / 64, 25% rotary) | 16,384 | 0.784 ms | 1.285 ms | 1.512 ms | 0.61x | 0.52x | 7.1x |
+
+- **Llama shapes, 1,024 tokens and above**: quantizing costs about what the FP16 append
+  costs, 0.91-1.14x. At 16,384 tokens it is slightly faster, because fewer bytes are written.
+- **Against quantizing in PyTorch**: 5-47x faster across all 24 points.
+- **gpt-neox-20b** is the exception: 0.52-0.65x of the FP16 append at 1,024 tokens and
+  above. Its head dim of 96 and rotary dim of 24 leave every tile partly masked. The cause
+  was not isolated.
+- **Below 1,024 tokens** the call is launch-bound and the timings are noisy. A single
+  token takes about 9-10 microseconds in FP16 and 11-16 in codes.
+
+Two passes agree within 2% at 1,024 tokens and above. The FP16 append is unchanged: at
+those sizes it is within 2.5% of the earlier run.
 
 ## Benchmark results
 
@@ -155,8 +220,17 @@ fixed per-call costs: one launch and one output allocation fewer.
 multiplication, a different formula from the kernel's. It covers both conventions, GQA /
 MQA, partial rotary, head dims that are not powers of two, contiguous and paged caches,
 skipped slots, every autotune config, more than 65,535 tokens, and tensors past 2^31
-elements. Those 40 tests all pass on A100, and 36 of them also run without a GPU. One more
-test checks that the Hub copy of the kernel matches the source.
+elements. One more test checks that the Hub copy of the kernel matches the source.
+
+The quantizing append is checked three ways: against a PyTorch reference, bit for bit
+against "append in FP16, then `quantize_kv`", and end to end by appending in codes and
+reading the same cache back through `decode_attention`. Rows chosen to stress it are
+included: all-positive rows next to masked padding, rows a few FP16 subnormals wide, and
+rows whose step rounds to zero.
+
+87 tests pass on A100, and 80 of them also run without a GPU. An 88th, the 8-bit form of
+the 70,000-token bit-exact test, was added after that run; its comparison passed on A100 as
+a script.
 
 ```bash
 pytest tests/test_rope.py -v                      # GPU
@@ -170,6 +244,7 @@ nothing, so every kernel test fails.
 
 ```bash
 python benchmarks/bench_rope.py
+python benchmarks/bench_rope.py --coded            # append into 8-bit and 4-bit caches
 python benchmarks/roofline/rope_roofline.py --output docs/figures/rope_roofline.png
 ```
 
@@ -178,4 +253,6 @@ python benchmarks/roofline/rope_roofline.py --output docs/figures/rope_roofline.
 - **AMD MI300X**: the kernels compile for it, but have not run on the hardware.
 - **Multiple GPUs**: not tested with tensors on a GPU other than the current device.
 - **vLLM**: no comparison yet with its rotary + append path.
-- **Kernel Hub**: packaged in `hub/rope/`, not published yet.
+- **Quantized append on partial-rotary shapes**: 0.52-0.65x of the FP16 append on
+  gpt-neox-20b; not yet understood.
+- **Accuracy of the quantized cache on a model** is not measured here.
