@@ -13,6 +13,12 @@ bandwidth, which is as fast as a plain memory copy. It is 1.1-3.8x faster than t
 PyTorch formulation, and within 14% of FlashAttention's CUDA kernel on GQA shapes, while
 reading a paged cache that FlashAttention cannot read directly.
 
+The cache can also be stored as 8-bit or 4-bit codes, which is 1.9x or 3.8x less memory.
+The kernel reads the codes directly, on integer tensor cores. With 8 sequences and 32k or
+more tokens a 4-bit cache is 1.12-1.32x faster than FP16; with one sequence it is about
+level. It stays well short of its own bandwidth bound: see
+[Quantized KV cache](#quantized-kv-cache-8-bit-and-4-bit).
+
 ```python
 import torch
 from triton_kernels import decode_attention
@@ -138,14 +144,141 @@ tokens one sequence reaches 67-68% of peak on the GQA shapes and 82% without GQA
 
 ![Decode attention roofline, batch 1](figures/decode_attention_roofline_batch1.png)
 
+## Quantized KV cache (8-bit and 4-bit)
+
+```python
+from triton_kernels import decode_attention, quantize_kv
+
+k_codes, k_qparams = quantize_kv(k_cache, bits=4)     # uint8 (blocks, block_size, kv_heads, D // 2)
+v_codes, v_qparams = quantize_kv(v_cache, bits=4)     # qparams: (blocks, block_size, kv_heads, 2)
+out = decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_len=1024,
+                       k_qparams=k_qparams, v_qparams=v_qparams)
+```
+
+### Format
+
+Each cached token of each KV head, one row of `D` values, gets its own range:
+`value = step * code + zero`. The step and zero are stored in FP16 next to the codes.
+
+| Format | Codes | Bytes per row of D = 128 | K + V memory vs FP16 |
+|---|---|---|---|
+| FP16 | none | 256 | 1x |
+| 8-bit | int8, -128 to 127 | 128 + 4 | 1.94x less |
+| 4-bit | 0 to 15, two per byte, element 2i in the low nibble | 64 + 4 | 3.76x less |
+
+K and V can use different formats, and either can stay in FP16.
+
+The 8-bit format is linear integer codes, not FP8. The kernel cannot read an FP8 cache, and
+nothing here is a comparison with one. Triton does not compile the FP8 E4M3 type for A100.
+
+### How it works
+
+1. **The scale and offset leave the inner loop.** With one step and one zero per token,
+   `q . k_t = step_t * (q . code_t) + zero_t * sum(q)`. Dequantizing costs one multiply-add
+   per score, not one per element, and the matrix product runs on the raw codes. V works
+   the same way: the codes meet `p_t * step_t`, and the zeros add one running sum per query row.
+2. **Codes stay integers.** A100 tensor cores multiply signed 8-bit integers. The query, and
+   later the attention weights, are rounded to 15 bits and split into two 7-bit digits, so
+   each product is two integer products. An 8-bit K tile then goes from global memory to
+   shared memory to the tensor cores without entering a register. Converting codes to FP16
+   first was the obvious design and was measured: 0.75x of FP16 speed for 8-bit and 1.01x
+   for 4-bit, against 1.11x for both with integer products on the same point.
+3. **4-bit codes are unpacked with masks, not shifts.** The low nibble is `byte & 0x0F`.
+   The high nibble stays where it is: `(byte ^ 0x80) & 0xF0` read as a signed byte is
+   `16 * (code - 8)`, and the 16 and the 8 are undone on the scores. In the A100 code
+   Triton 3.0 generates, the masked product takes 118 instructions per thread per tile and
+   the shifted one 286; the FP16 product takes 116.
+4. **Rounding is relative and centred.** The weights are rounded against the largest one in
+   the tile, per query row, so a tile of small weights keeps its precision. Codes are centred
+   before they meet the rounded weights, so the rounding error averages out. A test with FP32
+   queries bounds the kernel's own error at 1e-3 on outputs of order 1, the same size as the
+   rounding of an FP16 output.
+
+### Results
+
+A100-SXM4-80GB, Triton 3.0.0, block size 16, scattered pages. Same kernel, same data, three
+cache formats. Speedup is FP16 time divided by coded time.
+
+llama3-8b (32 query heads, 8 KV heads):
+
+| Sequences | Context | FP16 | 8-bit | 4-bit | 8-bit speedup | 4-bit speedup |
+|---|---|---|---|---|---|---|
+| 1 | 8,192 | 0.059 ms | 0.057 ms | 0.055 ms | 1.03x | 1.08x |
+| 1 | 32,768 | 0.131 ms | 0.131 ms | 0.119 ms | 1.00x | 1.10x |
+| 1 | 131,072 | 0.393 ms | 0.411 ms | 0.385 ms | 0.96x | 1.02x |
+| 8 | 8,192 | 0.217 ms | 0.206 ms | 0.182 ms | 1.05x | 1.19x |
+| 8 | 32,768 | 0.668 ms | 0.611 ms | 0.515 ms | 1.09x | 1.30x |
+| 8 | 131,072 | 2.424 ms | 2.198 ms | 1.832 ms | 1.10x | 1.32x |
+
+At 131,072 tokens, across shapes:
+
+| Shape (Q / KV heads) | Sequences | 8-bit speedup | 4-bit speedup | 4-bit, % of plain-copy bandwidth |
+|---|---|---|---|---|
+| llama3-8b (32 / 8) | 1 | 0.96x | 1.02x | 21% |
+| llama3-70b (64 / 8) | 1 | 0.95x | 1.01x | 21% |
+| llama2-7b (32 / 32) | 1 | 0.91x | 1.02x | 26% |
+| llama3-8b (32 / 8) | 8 | 1.10x | 1.32x | 35% |
+| llama3-70b (64 / 8) | 8 | 1.10x | 1.32x | 35% |
+| llama2-7b (32 / 32) | 8 | 1.01x | 1.12x | 31% |
+
+Across all 24 points:
+
+- **4-bit**: 0.84-1.32x. With eight sequences and 32,768 or more tokens it is 1.12-1.32x
+  (1.30-1.32x on the GQA shapes). With one sequence at those lengths it is 0.97-1.10x.
+- **8-bit**: 0.74-1.10x. With eight sequences and 32,768 or more tokens it is 1.01-1.10x;
+  with one sequence it is 0.88-1.00x, so slightly slower than FP16.
+- At 2,048 tokens with one sequence the call is launch-bound, and a coded cache is level
+  or slower (0.74-1.02x).
+- **Against FlashAttention** reading the same values in FP16, the 4-bit kernel is
+  1.02-1.32x on the GQA shapes with eight sequences and 0.89-1.36x with one.
+
+Two passes agree within 2% at every point of 32,768 tokens or more. The split rule was
+re-swept for coded caches and was not changed; it is within 9% of the best count from
+8,192 tokens up. The FP16 path is unchanged by this work: 22 of its 24 points are
+within 2% of the earlier run, and the other two are 30-microsecond launch-bound calls.
+
+### Why it is not 4x faster
+
+![Decode attention by cache format](figures/decode_attention_formats.png)
+
+A 4-bit cache has a quarter of the bytes, so its bandwidth bound is close to 4x the FP16
+one. With eight sequences and 32,768 or more tokens the kernel reaches 31-35% of
+plain-copy bandwidth on those bytes, where FP16 reaches 91-104%. A coded cache is bound by instructions per element, not by bandwidth.
+
+The time goes to V, not to K. At llama3-8b, eight sequences, 32,768 tokens:
+
+| K | V | Time | % of plain-copy bandwidth |
+|---|---|---|---|
+| FP16 | FP16 | 0.670 ms | 92% |
+| 8-bit | FP16 | 0.550 ms | 84% |
+| FP16 | 8-bit | 0.641 ms | 72% |
+
+Both mixed rows read the same number of bytes. The product for V contracts over tokens, so
+it reads the V tile down its columns, and a tile is stored by rows. FP16 has a transposing
+16-bit load for that. Bytes do not: Triton fetches them from shared memory one at a time,
+64 single-byte loads per thread per tile. Removing the weight-rounding arithmetic changed the
+time by 1%, and removing the second digit product did not change it, so the gather is the
+cost.
+
+Storing V with tokens last inside each block makes those columns contiguous. Two prototypes
+of that were slower in Triton 3.0 (the better one took 0.77 ms against 0.61 ms for 8-bit),
+and its 4-bit form crashed the compiler at tiles of 128 tokens or more, so the cache keeps
+one layout.
+
 ## Correctness
 
 `tests/test_decode_attention.py` checks the kernel against a PyTorch reference that uses
 one softmax over the whole context, with no splitting and with KV heads expanded. It covers
 GQA and MQA, head dims and block sizes that are not powers of two, mixed and empty
 sequences, scattered pages, bad block ids, every autotune config, BF16, a 100,000-token
-context, and a cache past 2^31 elements. All 20 tests pass on A100; 17 of them also run
-without a GPU.
+context, and a cache past 2^31 elements.
+
+Coded caches are checked against attention over the dequantized values, so those tests
+measure the kernel and not the quantizer. They cover every pairing of FP16, 8-bit and 4-bit
+for K and V, tokens with their own offsets and ranges from 1e-3 to 3, head dims of 16 and
+32, BF16 queries, and a sequence whose every block id is invalid.
+
+All 73 tests pass on A100; 66 of them also run without a GPU.
 
 ```bash
 pytest tests/test_decode_attention.py -v                      # GPU
@@ -160,16 +293,28 @@ in `tl.dot`.
 ```bash
 python benchmarks/bench_decode_attention.py
 python benchmarks/bench_decode_attention.py --sweep-splits
+python benchmarks/bench_decode_attention.py --compare-formats      # FP16 vs 8-bit vs 4-bit
+python benchmarks/bench_decode_attention.py --kv-bits 4            # 4-bit against the baselines
 python benchmarks/roofline/decode_attention_roofline.py --batch 8 \
     --output docs/figures/decode_attention_roofline.png
+python benchmarks/roofline/decode_attention_roofline.py --formats --batch 8 \
+    --output docs/figures/decode_attention_formats.png
 ```
 
 The FlashAttention column needs `pip install flash-attn`; without it the column reads "n/a".
 
 ## Limitations and future work
 
-- **FP16 and BF16 caches only.** Reading a 4-bit or FP8 cache with in-kernel dequantization
-  is the next stage; it would cut the bytes that bound this kernel by 4x or 2x.
+- **Coded caches are instruction-bound.** A 4-bit cache runs at about a third of its
+  bandwidth bound. The gap is the byte gather for V described above.
+- **No FP8.** The 8-bit format is linear integer codes.
+- **Accuracy is not measured on a model.** The tests show the kernel computes attention over
+  the dequantized values. What 4 bits per element with a per-token range does to a model's
+  output is a property of that scheme and has not been evaluated here.
+- **Nothing writes a coded cache yet.** `quantize_kv` is a PyTorch function over a whole
+  cache. Quantizing on append, inside `rope_kv_append`, is the next stage.
+- **Tuning noise with one sequence.** In one run the autotuner picked a config that took
+  0.56 ms on a 4-bit point the benchmark measured at 0.39 ms.
 - **Tuned on A100 only.** The split rule and the config list come from one card.
 - **AMD MI300X and H100**: the kernels compile for both, but have not run on either.
 - **vLLM**: no comparison yet with its paged-attention kernel.
