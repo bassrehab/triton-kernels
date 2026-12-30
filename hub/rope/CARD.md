@@ -19,6 +19,9 @@ On an A100 it is **4.5-8.0x faster than the equivalent PyTorch ops** and 1.10-1.
 than an unfused Triton pipeline. At 16,384 tokens it moves data at 94-98% of the rate a
 plain memory copy reaches on the same card (Llama shapes).
 
+It can also write the cache as **8-bit or 4-bit codes** with a step and an offset per
+cached token, so K and V are never stored at full precision.
+
 ## Usage
 
 ```python
@@ -40,12 +43,33 @@ cos, sin = rope.rope_cos_sin(positions, rotary_dim=D, base=500000.0)
 q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=positions)
 ```
 
+## Writing a quantized cache
+
+```python
+k_cache = torch.zeros(1024, 8, D // 2, device="cuda", dtype=torch.uint8)     # 4-bit codes
+v_cache = torch.zeros_like(k_cache)
+k_qparams = torch.zeros(1024, 8, 2, device="cuda", dtype=torch.float16)      # step and zero
+v_qparams = torch.zeros_like(k_qparams)
+q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=positions,
+                            k_qparams=k_qparams, v_qparams=v_qparams)
+```
+
+- An `int8` cache with last dim `D` is written as 8-bit codes (-128 to 127). A `uint8` cache
+  with last dim `D // 2` is written as 4-bit codes (0 to 15), element `2i` in the low nibble
+  of byte `i`. K and V can use different formats.
+- Each token of each head gets its own range: `value = step * code + zero`, with `step` and
+  `zero` stored in the qparams tensor.
+- On A100, with Llama shapes and 1,024 tokens or more, this takes 0.91-1.14x the time of the
+  FP16 append, and is 5-47x faster than quantizing the appended tokens in PyTorch.
+- Half-split pairing needs a rotary dim that is a multiple of 4 for a 4-bit K cache.
+- The 8-bit format is linear integer codes, not FP8.
+
 ## Public API
 
 | Symbol | Purpose |
 |--------|---------|
 | `rope(q, k, cos, sin, interleaved=False)` | Rotate Q and K in one launch. Returns `(q_rot, k_rot)`. |
-| `rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping, interleaved=False)` | Rotate Q and K, write rotated K and V into the caches in place. Returns `q_rot`. |
+| `rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping, interleaved=False, k_qparams=None, v_qparams=None)` | Rotate Q and K, write rotated K and V into the caches in place. Returns `q_rot`. |
 | `rope_cos_sin(positions, rotary_dim, base=10000.0)` | Build the `(T, rotary_dim // 2)` rotation tables. |
 
 ## Conventions and layouts
@@ -70,6 +94,7 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100 (40/40), including more
-than 65,535 tokens and tensors past 2^31 elements. Source, roofline analysis, and writeup:
+**Version 1.** Load with `version=1`. Correctness validated on A100 (87/87), including more
+than 65,535 tokens and tensors past 2^31 elements. The quantized append adds two optional
+arguments; existing calls are unchanged. Source, roofline analysis, and writeup:
 <https://github.com/bassrehab/triton-kernels>.

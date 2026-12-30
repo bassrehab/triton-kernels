@@ -311,8 +311,8 @@ The FlashAttention column needs `pip install flash-attn`; without it the column 
 - **Accuracy is not measured on a model.** The tests show the kernel computes attention over
   the dequantized values. What 4 bits per element with a per-token range does to a model's
   output is a property of that scheme and has not been evaluated here.
-- **Nothing writes a coded cache yet.** `quantize_kv` is a PyTorch function over a whole
-  cache. Quantizing on append, inside `rope_kv_append`, is the next stage.
+- **Writing a coded cache**: `rope_kv_append` writes this format directly, bit for bit
+  what `quantize_kv` gives on an FP16 cache. See [rope.md](rope.md#writing-a-quantized-cache).
 - **Tuning noise with one sequence.** In one run the autotuner picked a config that took
   0.56 ms on a 4-bit point the benchmark measured at 0.39 ms.
 - **Tuned on A100 only.** The split rule and the config list come from one card.
