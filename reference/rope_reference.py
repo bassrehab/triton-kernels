@@ -7,7 +7,7 @@ Triton), so it runs on CPU and defines the numerics the kernels must match.
 Tensors use the packed-token layout (T, H, D): T tokens, H heads, D head dim. cos / sin
 are (T, R // 2), one row per token, where R <= D is the number of rotated dims.
 """
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -84,3 +84,48 @@ def rope_kv_append_reference(
     k_flat[slot_mapping[keep]] = k_rot[keep].to(k_flat.dtype)
     v_flat[slot_mapping[keep]] = v[keep].to(v_flat.dtype)
     return q_rot, k_new, v_new
+
+
+def rope_kv_append_coded_reference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    k_qparams: Optional[torch.Tensor],
+    v_qparams: Optional[torch.Tensor],
+    slot_mapping: torch.Tensor,
+    interleaved: bool = False,
+) -> Tuple[torch.Tensor, ...]:
+    """
+    Rotate Q and K, then write K and V into copies of the caches, quantizing where a cache
+    holds codes.
+
+    A cache of int8 is written as 8-bit codes and a cache of uint8 as packed 4-bit codes,
+    in the format of `quantize_kv_reference`; its qparams tensor receives the step and zero
+    of every written token. A floating-point cache is written as is and its qparams must be
+    None.
+
+    Returns ``(q_rot, k_cache, v_cache, k_qparams, v_qparams)``, all copies.
+    """
+    from reference.decode_attention_reference import quantize_kv_reference
+
+    q_rot = rope_reference(q, cos, sin, interleaved)
+    k_rot = rope_reference(k, cos, sin, interleaved)
+    keep = slot_mapping >= 0
+    slots = slot_mapping[keep]
+    out = []
+    for rows, cache, qparams in ((k_rot[keep], k_cache, k_qparams), (v[keep], v_cache, v_qparams)):
+        cache = cache.clone()
+        flat = cache.view(-1, *cache.shape[-2:])
+        if cache.is_floating_point():
+            flat[slots] = rows.to(flat.dtype)
+        else:
+            qparams = qparams.clone()
+            codes, qp = quantize_kv_reference(rows, 8 if cache.dtype == torch.int8 else 4)
+            flat[slots] = codes
+            qparams.view(-1, cache.shape[-2], 2)[slots] = qp.to(qparams.dtype)
+        out.append((cache, qparams))
+    return q_rot, out[0][0], out[1][0], out[0][1], out[1][1]

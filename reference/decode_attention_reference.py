@@ -97,10 +97,11 @@ def quantize_kv_reference(cache: torch.Tensor, bits: int = 4) -> Tuple[torch.Ten
     x = cache.float()
     lo = x.min(dim=-1, keepdim=True).values
     hi = x.max(dim=-1, keepdim=True).values
-    step = (hi - lo) / (high - low)
+    step = (hi - lo) * (1.0 / (high - low))             # a product, so every implementation agrees on it
     qparams = torch.cat([step, lo - low * step], dim=-1).to(cache.dtype)
     step, zero = qparams[..., :1].float(), qparams[..., 1:].float()
-    codes = torch.clamp(torch.round((x - zero) / torch.clamp(step, min=1e-30)), low, high)
+    # Ties round up, so the format can be written by a kernel that only has floor.
+    codes = torch.clamp(torch.floor((x - zero) / torch.clamp(step, min=1e-30) + 0.5), low, high)
     if bits == 8:
         return codes.to(torch.int8), qparams
     codes = codes.to(torch.uint8)

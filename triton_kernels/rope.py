@@ -18,6 +18,10 @@ Tensors use the packed-token layout (T, H, D): T tokens, H heads, D head dim. On
 first R dims are rotated (R = 2 * cos.shape[-1]); dims [R, D) are copied unchanged, which
 covers partial-rotary models.
 
+`rope_kv_append` can also write the cache as 8-bit or 4-bit codes with a step and an offset
+per cached token, the format `decode_attention` reads. K and V then never exist in the
+cache at full precision.
+
 Performance characteristics:
 - 3 FLOPs per rotated element against 4 bytes moved (FP16 read + write), so arithmetic
   intensity is ~0.75 FLOPs/byte. Memory-bound at every shape.
@@ -25,7 +29,7 @@ Performance characteristics:
 
 Reference: https://arxiv.org/abs/2104.09864
 """
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -84,6 +88,137 @@ def _rotate_heads(
         t_mask = h_mask & (offs_t[None, :] < D - R)
         t = tl.load(src_h + R + offs_t[None, :], mask=t_mask, other=0.0)
         tl.store(dst_h + R + offs_t[None, :], t.to(Dst.dtype.element_ty), mask=t_mask)
+
+
+@triton.jit
+def _row_range(x, mask):
+    """Smallest and largest unmasked value of each row of a tile."""
+    return tl.min(tl.where(mask, x, 3.0e38), axis=1), tl.max(tl.where(mask, x, -3.0e38), axis=1)
+
+
+@triton.jit
+def _store_qparams(QDst, lo, hi, row_mask, BITS: tl.constexpr):
+    """Store the step and zero of each row, and return them as the kernel will read them back."""
+    # subhadipmitra@, 2026-12-30: value = step * code + zero. 8-bit codes run from -128 to
+    # 127, so their zero sits 128 steps above the row minimum; 4-bit codes run from 0 to 15.
+    # This is the arithmetic of `quantize_kv` in decode_attention.py, operation for
+    # operation, so that appending in codes gives the same bytes as appending in FP16 and
+    # quantizing the cache afterwards.
+    # Rows past the last head hold the sentinels of _row_range; keep them finite.
+    lo = tl.where(row_mask, lo, 0.0)
+    hi = tl.where(row_mask, hi, 0.0)
+    # subhadipmitra@, 2026-12-30: the step is the range times a constant, not the range
+    # divided by 255 or 15. A division by a constant is not computed the same way
+    # everywhere (PyTorch and an exactly rounded division disagree in the last bit), and
+    # that bit, times 128, is enough to change a stored zero. A multiplication is exact.
+    if BITS == 8:
+        step = (hi - lo) * (1.0 / 255.0)
+        zero = lo + 128.0 * step
+    else:
+        step = (hi - lo) * (1.0 / 15.0)
+        zero = lo
+    # Round both to their stored dtype before choosing codes: the codes should be the best
+    # ones for the numbers a reader will see.
+    step = step.to(QDst.dtype.element_ty)
+    zero = zero.to(QDst.dtype.element_ty)
+    tl.store(QDst, step, mask=row_mask)
+    tl.store(QDst + 1, zero, mask=row_mask)
+    return step.to(tl.float32), zero.to(tl.float32)
+
+
+@triton.jit
+def _codes(x, step, zero, BITS: tl.constexpr):
+    """Nearest code of each element, as int32."""
+    # A constant row has step 0; its codes are then 0 and its value is the zero.
+    # subhadipmitra@, 2026-12-30: div_rn, not "/". On NVIDIA, Triton compiles "/" to a fast
+    # division that can be off in the last bit, which moves a code by one when the quotient
+    # is next to a half: on A100 about 1 code in 20,000 differed from PyTorch's.
+    c = tl.floor(tl.math.div_rn(x - zero[:, None], tl.broadcast_to(tl.maximum(step, 1e-30)[:, None], x.shape)) + 0.5)
+    if BITS == 8:
+        c = tl.minimum(tl.maximum(c, -128.0), 127.0)
+    else:
+        c = tl.minimum(tl.maximum(c, 0.0), 15.0)
+    return c.to(tl.int32)
+
+
+@triton.jit
+def _store_codes(Dst, codes, row_mask, count, BLOCK_H: tl.constexpr, WIDTH: tl.constexpr, BITS: tl.constexpr):
+    """Store `count` codes per row at Dst: one per byte, or two per byte at 4 bits."""
+    if BITS == 8:
+        offs = tl.arange(0, WIDTH)
+        tl.store(Dst + offs[None, :], codes.to(Dst.dtype.element_ty), mask=row_mask & (offs[None, :] < count))
+    else:
+        # Element 2i goes in the low nibble of byte i and element 2i + 1 in the high nibble.
+        even, odd = tl.split(tl.reshape(codes, (BLOCK_H, WIDTH // 2, 2)))
+        offs = tl.arange(0, WIDTH // 2)
+        tl.store(Dst + offs[None, :], (even | (odd << 4)).to(Dst.dtype.element_ty),
+                 mask=row_mask & (offs[None, :] < count // 2))
+
+
+@triton.jit
+def _rotate_quantize_heads(
+    Src, src_stride_h,
+    Dst, dst_stride_h,            # Codes: one byte per element, or per two elements at 4 bits
+    QDst, qdst_stride_h,          # Step and zero per head: [.., NUM_HEADS, 2]
+    offs_h, NUM_HEADS,
+    cos, sin,
+    D: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HALF: tl.constexpr,
+    TAIL: tl.constexpr,
+    INTERLEAVED: tl.constexpr,
+    BITS: tl.constexpr,
+):
+    """Rotate one tile of heads for a single token and store it as codes."""
+    src_h = Src + offs_h[:, None] * src_stride_h
+    dst_h = Dst + offs_h[:, None] * dst_stride_h
+    h_mask = offs_h[:, None] < NUM_HEADS
+    offs_p = tl.arange(0, HALF)
+    p_mask = h_mask & (offs_p[None, :] < R // 2)
+
+    # subhadipmitra@, 2026-12-30: the rotation is written out again here and not shared
+    # with _rotate_heads. That one stores each half as soon as it is rotated; this one has
+    # to hold the whole row in registers, because the codes depend on the row's range.
+    if INTERLEAVED:
+        offs_r = tl.arange(0, 2 * HALF)
+        x = tl.load(src_h + offs_r[None, :], mask=h_mask & (offs_r[None, :] < R), other=0.0).to(tl.float32)
+        x1, x2 = tl.split(tl.reshape(x, (BLOCK_H, HALF, 2)))
+    else:
+        x1 = tl.load(src_h + offs_p[None, :], mask=p_mask, other=0.0).to(tl.float32)
+        x2 = tl.load(src_h + R // 2 + offs_p[None, :], mask=p_mask, other=0.0).to(tl.float32)
+    # subhadipmitra@, 2026-12-30: round the rotated values to the input dtype before
+    # quantizing them. Those are the values an FP16 cache would have held, which keeps this
+    # path bit-identical to "append in FP16, then quantize the cache".
+    y1 = (x1 * cos[None, :] - x2 * sin[None, :]).to(Src.dtype.element_ty).to(tl.float32)
+    y2 = (x2 * cos[None, :] + x1 * sin[None, :]).to(Src.dtype.element_ty).to(tl.float32)
+
+    lo1, hi1 = _row_range(y1, p_mask)
+    lo2, hi2 = _row_range(y2, p_mask)
+    lo = tl.minimum(lo1, lo2)
+    hi = tl.maximum(hi1, hi2)
+    if TAIL > 0:
+        offs_t = tl.arange(0, TAIL)
+        t_mask = h_mask & (offs_t[None, :] < D - R)
+        tail = tl.load(src_h + R + offs_t[None, :], mask=t_mask, other=0.0).to(tl.float32)
+        lo_t, hi_t = _row_range(tail, t_mask)
+        lo = tl.minimum(lo, lo_t)
+        hi = tl.maximum(hi, hi_t)
+
+    step, zero = _store_qparams(QDst + offs_h * qdst_stride_h, lo, hi, offs_h < NUM_HEADS, BITS)
+    c1 = _codes(y1, step, zero, BITS)
+    c2 = _codes(y2, step, zero, BITS)
+    if INTERLEAVED:
+        if BITS == 8:
+            _store_codes(dst_h, tl.reshape(tl.join(c1, c2), (BLOCK_H, 2 * HALF)), h_mask, R, BLOCK_H, 2 * HALF, BITS)
+        else:
+            # A rotation pair is elements 2i and 2i + 1, which is exactly one byte.
+            tl.store(dst_h + offs_p[None, :], (c1 | (c2 << 4)).to(Dst.dtype.element_ty), mask=p_mask)
+    else:
+        _store_codes(dst_h, c1, h_mask, R // 2, BLOCK_H, HALF, BITS)
+        _store_codes(dst_h + (R // 2) * BITS // 8, c2, h_mask, R // 2, BLOCK_H, HALF, BITS)
+    if TAIL > 0:
+        _store_codes(dst_h + R * BITS // 8, _codes(tail, step, zero, BITS), h_mask, D - R, BLOCK_H, TAIL, BITS)
 
 
 # subhadipmitra@, 2026-12-30: BLOCK_H is the main knob. Larger tiles reuse one cos/sin
@@ -156,12 +291,13 @@ def _rope_kernel(
 # as long as the inputs do not share memory with the caches (rope_kv_append rejects that).
 # Anything that accumulates (atomic_add) would need reset_to_zero here, and that would
 # wipe the cache.
-@triton.autotune(configs=_ROPE_CONFIGS, key=_ROPE_KEY)
+@triton.autotune(configs=_ROPE_CONFIGS, key=_ROPE_KEY + ['K_BITS', 'V_BITS'])
 @triton.jit
 def _rope_kv_append_kernel(
     Q, K, V,                      # Inputs: [T, NUM_HQ, D], [T, NUM_HK, D] x 2
     QOut,                         # Rotated Q: [T, NUM_HQ, D]
-    KCache, VCache,               # Caches, written in place: [NUM_SLOTS, NUM_HK, D]
+    KCache, VCache,               # Caches, written in place: [NUM_SLOTS, NUM_HK, D], or codes
+    KQ, VQ,                       # Step and zero per cached token, for caches of codes: [NUM_SLOTS, NUM_HK, 2]
     Slots,                        # Destination slot per token (int64): [T]
     Cos, Sin,                     # Rotation tables: [T, R // 2]
     NUM_HQ, NUM_HK, NUM_SLOTS,
@@ -171,6 +307,8 @@ def _rope_kv_append_kernel(
     stride_qot, stride_qoh,
     stride_kcs, stride_kch,
     stride_vcs, stride_vch,
+    stride_kqs, stride_kqh,
+    stride_vqs, stride_vqh,
     stride_ct, stride_st,
     T_BUCKET,                     # autotune key only, unused in the body
     D: tl.constexpr,
@@ -179,6 +317,11 @@ def _rope_kv_append_kernel(
     HALF: tl.constexpr,
     TAIL: tl.constexpr,
     INTERLEAVED: tl.constexpr,
+    K_BITS: tl.constexpr,         # 0 for a floating-point cache, or 8 or 4 for codes
+    V_BITS: tl.constexpr,
+    # subhadipmitra@, 2026-12-30: BLOCK_H stays last. It comes from the autotune config, and
+    # Triton 3.0 builds the tuning key from the arguments the caller passed, by position:
+    # an autotuned argument placed before a key argument shifts every key after it.
     BLOCK_H: tl.constexpr,
 ):
     """Rotate Q, and write rotated K plus V straight into their cache slots."""
@@ -206,17 +349,32 @@ def _rope_kv_append_kernel(
         # other GPU memory; checking it on the host would force a device sync per layer.
         if slot >= 0:
             if slot < NUM_SLOTS:
-                _rotate_heads(K + pid_t * stride_kt, stride_kh,
-                              KCache + slot * stride_kcs, stride_kch,
-                              offs_h, NUM_HK, cos, sin, D, R, BLOCK_H, HALF, TAIL, INTERLEAVED)
+                if K_BITS == 0:
+                    _rotate_heads(K + pid_t * stride_kt, stride_kh,
+                                  KCache + slot * stride_kcs, stride_kch,
+                                  offs_h, NUM_HK, cos, sin, D, R, BLOCK_H, HALF, TAIL, INTERLEAVED)
+                else:
+                    _rotate_quantize_heads(K + pid_t * stride_kt, stride_kh,
+                                           KCache + slot * stride_kcs, stride_kch,
+                                           KQ + slot * stride_kqs, stride_kqh,
+                                           offs_h, NUM_HK, cos, sin,
+                                           D, R, BLOCK_H, HALF, TAIL, INTERLEAVED, K_BITS)
 
                 # V carries no position information in RoPE, so it is a plain copy.
                 offs_d = tl.arange(0, BLOCK_D)
-                v_mask = (offs_h[:, None] < NUM_HK) & (offs_d[None, :] < D)
+                h_mask = offs_h[:, None] < NUM_HK
+                v_mask = h_mask & (offs_d[None, :] < D)
                 v = tl.load(V + pid_t * stride_vt + offs_h[:, None] * stride_vh + offs_d[None, :],
                             mask=v_mask, other=0.0)
-                tl.store(VCache + slot * stride_vcs + offs_h[:, None] * stride_vch + offs_d[None, :],
-                         v.to(VCache.dtype.element_ty), mask=v_mask)
+                v_dst = VCache + slot * stride_vcs + offs_h[:, None] * stride_vch
+                if V_BITS == 0:
+                    tl.store(v_dst + offs_d[None, :], v.to(VCache.dtype.element_ty), mask=v_mask)
+                else:
+                    v = v.to(tl.float32)
+                    lo, hi = _row_range(v, v_mask)
+                    step, zero = _store_qparams(VQ + slot * stride_vqs + offs_h * stride_vqh, lo, hi,
+                                                offs_h < NUM_HK, V_BITS)
+                    _store_codes(v_dst, _codes(v, step, zero, V_BITS), h_mask, D, BLOCK_H, BLOCK_D, V_BITS)
 
 
 def _check_inputs(
@@ -312,6 +470,29 @@ def rope(
     return q_out, k_out
 
 
+def _cache_bits(cache: torch.Tensor, qparams: Optional[torch.Tensor], num_hk: int, D: int, name: str) -> int:
+    """Format of one cache: 0 for floating point, or the code width. Raises on a bad layout."""
+    if cache.dim() not in (3, 4) or cache.shape[-2] != num_hk:
+        raise ValueError(f"{name}_cache must be (..., {num_hk}, head dim) with 3 or 4 dims, got {tuple(cache.shape)}")
+    if cache.is_floating_point():
+        if qparams is not None:
+            raise ValueError(f"{name}_qparams was given, but {name}_cache is floating point")
+        if cache.shape[-1] != D:
+            raise ValueError(f"{name}_cache has head dim {cache.shape[-1]}, expected {D}")
+        return 0
+    if cache.dtype == torch.int8 and cache.shape[-1] == D:
+        bits = 8
+    elif cache.dtype == torch.uint8 and 2 * cache.shape[-1] == D:
+        bits = 4
+    else:
+        raise ValueError(f"{name}_cache must be floating point, int8 codes of head dim {D}, or uint8 "
+                         f"4-bit codes of {D // 2} bytes; got {cache.dtype} with last dim {cache.shape[-1]}")
+    if qparams is None or not qparams.is_floating_point() or qparams.shape != cache.shape[:-1] + (2,):
+        raise ValueError(f"{name}_qparams must be a floating-point tensor of shape "
+                         f"{tuple(cache.shape[:-1]) + (2,)}")
+    return bits
+
+
 def rope_kv_append(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -322,11 +503,14 @@ def rope_kv_append(
     v_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     interleaved: bool = False,
+    k_qparams: Optional[torch.Tensor] = None,
+    v_qparams: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Rotate Q and K, and write rotated K and V into the KV cache, in one launch.
 
-    `k_cache` and `v_cache` are modified in place.
+    `k_cache` and `v_cache` are modified in place, and so are `k_qparams` and `v_qparams`
+    when given.
 
     Parameters
     ----------
@@ -338,7 +522,9 @@ def rope_kv_append(
         Rotation tables of shape (T, R // 2), one row per token.
     k_cache, v_cache : torch.Tensor
         Contiguous (num_slots, num_k_heads, D) or paged
-        (num_blocks, block_size, num_k_heads, D) caches.
+        (num_blocks, block_size, num_k_heads, D) caches. Either may instead be a cache of
+        codes, which is then written quantized: int8 with last dim D for 8 bits, or uint8
+        with last dim D // 2 for 4 bits. K and V need not use the same format.
     slot_mapping : torch.Tensor
         Integer tensor of shape (T,) with each token's destination slot. For a paged
         cache, slot = block_id * block_size + offset. Slots outside [0, num_slots) are
@@ -346,6 +532,12 @@ def rope_kv_append(
         if two tokens share one, the slot can end up with a mix of both tokens' K and V.
     interleaved : bool
         Pairing convention, as in `rope`.
+    k_qparams, v_qparams : torch.Tensor, optional
+        For a cache of codes: a floating-point tensor shaped like the cache with a last
+        dim of 2, which receives the step and zero of every written token,
+        `value = step * code + zero`. Each token of each head gets its own range. The
+        result is the format `decode_attention` reads, and the same bytes as appending in
+        FP16 and then calling `quantize_kv` on the cache.
 
     Returns
     -------
@@ -357,18 +549,31 @@ def rope_kv_append(
         raise ValueError(f"v {tuple(v.shape)} must match k {tuple(k.shape)}")
     if slot_mapping.shape != (T,) or slot_mapping.is_floating_point():
         raise ValueError(f"slot_mapping must be an integer tensor of shape ({T},)")
-    if k_cache.shape != v_cache.shape or k_cache.dim() not in (3, 4) \
-            or k_cache.shape[-2:] != (num_hk, D):
-        raise ValueError(f"caches must be (..., {num_hk}, {D}) with 3 or 4 dims, "
-                         f"got {tuple(k_cache.shape)} and {tuple(v_cache.shape)}")
+    k_bits = _cache_bits(k_cache, k_qparams, num_hk, D, "k")
+    v_bits = _cache_bits(v_cache, v_qparams, num_hk, D, "v")
+    if k_cache.shape[:-1] != v_cache.shape[:-1]:
+        raise ValueError(f"caches must have the same slots and heads, got {tuple(k_cache.shape)} "
+                         f"and {tuple(v_cache.shape)}")
+    # subhadipmitra@, 2026-12-30: two 4-bit elements share a byte, and the kernel packs
+    # each rotated half by itself. With an odd half, the last element of one half and the
+    # first of the next would meet in one byte.
+    if k_bits == 4 and not interleaved and R % 4 != 0:
+        raise ValueError(f"a 4-bit half-split cache needs a rotary dim that is a multiple of 4, got {R}")
+    # A floating-point cache has no step and zero; the kernel never touches the stand-in.
+    k_qp = q if k_qparams is None else k_qparams
+    v_qp = q if v_qparams is None else v_qparams
+    written = [k_cache, v_cache] + [t for t in (k_qparams, v_qparams) if t is not None]
     # subhadipmitra@, 2026-12-30: caches are written in place, so a non-contiguous cache
     # has to be an error. Quietly calling .contiguous(), as we do for inputs, would write
     # into a temporary copy and lose the update. Same reason for .view over .reshape.
-    if k_cache.stride(-1) != 1 or v_cache.stride(-1) != 1:
-        raise ValueError("k_cache and v_cache must be contiguous in the last dim")
-    k_flat, v_flat = k_cache.view(-1, num_hk, D), v_cache.view(-1, num_hk, D)
+    if any(t.stride(-1) != 1 for t in written):
+        raise ValueError("k_cache, v_cache and their qparams must be contiguous in the last dim")
+    k_flat = k_cache.view(-1, num_hk, k_cache.shape[-1])
+    v_flat = v_cache.view(-1, num_hk, v_cache.shape[-1])
+    k_qp = k_qp.view(-1, num_hk, 2) if k_bits else k_qp
+    v_qp = v_qp.view(-1, num_hk, 2) if v_bits else v_qp
 
-    if any(t.device != q.device for t in (v, k_cache, v_cache, slot_mapping)):
+    if any(t.device != q.device for t in [v, slot_mapping] + written):
         raise ValueError("all tensors must be on the same device")
 
     q_out = q.new_empty(q.shape)
@@ -377,7 +582,7 @@ def rope_kv_append(
     # subhadipmitra@, 2026-12-30: compare whole allocations, not exact ranges. It is cheap,
     # and an input living in the same allocation as a cache is almost always the in-place
     # case this is meant to catch.
-    cache_memory = {k_cache.untyped_storage().data_ptr(), v_cache.untyped_storage().data_ptr()}
+    cache_memory = {t.untyped_storage().data_ptr() for t in written}
     if any(t.untyped_storage().data_ptr() in cache_memory for t in (q, k, v)):
         raise ValueError("q, k and v must not share memory with k_cache or v_cache")
     q, k, v, cos, sin = (_unit_stride(t) for t in (q, k, v, cos, sin))
@@ -388,7 +593,7 @@ def rope_kv_append(
         return (T * triton.cdiv(num_hq, meta['BLOCK_H']),)
 
     _rope_kv_append_kernel[grid](
-        q, k, v, q_out, k_flat, v_flat, slots, cos, sin,
+        q, k, v, q_out, k_flat, v_flat, k_qp, v_qp, slots, cos, sin,
         num_hq, num_hk, k_flat.shape[0],
         q.stride(0), q.stride(1),
         k.stride(0), k.stride(1),
@@ -396,10 +601,13 @@ def rope_kv_append(
         q_out.stride(0), q_out.stride(1),
         k_flat.stride(0), k_flat.stride(1),
         v_flat.stride(0), v_flat.stride(1),
+        k_qp.stride(0), k_qp.stride(1),
+        v_qp.stride(0), v_qp.stride(1),
         cos.stride(0), sin.stride(0),
         triton.next_power_of_2(T),
         D=D, R=R, BLOCK_D=triton.next_power_of_2(D),
         HALF=HALF, TAIL=TAIL, INTERLEAVED=interleaved,
+        K_BITS=k_bits, V_BITS=v_bits,
     )
     return q_out
 

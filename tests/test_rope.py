@@ -3,8 +3,8 @@
 Two layers:
   - `TestRopeReference`: mathematical properties of the PyTorch reference. CPU only, no
     Triton needed.
-  - `TestRopeKernel` / `TestRopeKVAppend`: Triton kernels vs the reference. These need a
-    GPU, or Triton's CPU interpreter:
+  - `TestRopeKernel` / `TestRopeKVAppend` / `TestRopeKVAppendCoded`: Triton kernels vs the
+    reference. These need a GPU, or Triton's CPU interpreter:
 
         TRITON_INTERPRET=1 pytest tests/test_rope.py -v
 """
@@ -14,7 +14,16 @@ from pathlib import Path
 import pytest
 import torch
 
-from reference.rope_reference import rope_kv_append_reference, rope_reference
+from reference.decode_attention_reference import (
+    decode_attention_reference,
+    dequantize_kv_reference,
+    quantize_kv_reference,
+)
+from reference.rope_reference import (
+    rope_kv_append_coded_reference,
+    rope_kv_append_reference,
+    rope_reference,
+)
 
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 DEVICE = "cuda" if torch.cuda.is_available() and not INTERPRET else "cpu"
@@ -37,6 +46,11 @@ def _pin_config_in_interpreter(monkeypatch):
 
         for kernel in (_rope_kernel, _rope_kv_append_kernel):
             monkeypatch.setattr(kernel, "configs", [_ROPE_CONFIGS[2]])
+        # One test reads back what it appended, through the decode attention kernels.
+        from triton_kernels.decode_attention import _decode_reduce_kernel, _decode_split_kernel
+
+        for kernel in (_decode_split_kernel, _decode_reduce_kernel):
+            monkeypatch.setattr(kernel, "configs", kernel.configs[:1])
 
 
 def _tables(positions: torch.Tensor, R: int, base: float = 10000.0):
@@ -309,3 +323,277 @@ class TestRopeKVAppend:
         bad = self._cache(8, 4, 128)[..., ::2]
         with pytest.raises(ValueError, match="contiguous"):
             rope_kv_append(q, k, v, cos, sin, bad, bad, torch.arange(2, device=DEVICE))
+
+
+@requires_triton
+class TestRopeKVAppendCoded:
+    """`rope_kv_append` writing the cache as 8-bit or 4-bit codes."""
+
+    FILL = {torch.float16: 7.0, torch.int8: 77, torch.uint8: 0x5A}
+
+    def _cache(self, bits, slots, HK, D):
+        """An empty cache of the given format and its qparams (None for FP16), both sentinel-filled."""
+        dtype, width = {0: (torch.float16, D), 8: (torch.int8, D), 4: (torch.uint8, D // 2)}[bits]
+        cache = torch.full((*slots, HK, width), self.FILL[dtype], device=DEVICE, dtype=dtype)
+        qparams = None if bits == 0 else torch.full((*slots, HK, 2), 7.0, device=DEVICE, dtype=torch.float16)
+        return cache, qparams
+
+    @staticmethod
+    def _values(cache, qparams, bits):
+        return cache.float() if bits == 0 else dequantize_kv_reference(cache, qparams, bits)
+
+    @pytest.mark.parametrize("k_bits,v_bits", [(8, 8), (4, 4), (4, 0), (0, 8), (8, 4)])
+    @pytest.mark.parametrize("interleaved", [False, True])
+    @pytest.mark.parametrize("T,HQ,HK,D,R", [
+        (1, 32, 8, 128, 128),
+        (9, 12, 5, 64, 64),
+        (4, 8, 8, 80, 20),              # partial rotary, head dim not a power of two
+    ])
+    def test_matches_reference(self, k_bits, v_bits, interleaved, T, HQ, HK, D, R):
+        from triton_kernels.rope import rope_kv_append
+
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, R)
+        k_cache, k_qp = self._cache(k_bits, (32,), HK, D)
+        v_cache, v_qp = self._cache(v_bits, (32,), HK, D)
+        slots = torch.arange(T, device=DEVICE) + 11
+        q_ref, k_ref, v_ref, kq_ref, vq_ref = rope_kv_append_coded_reference(
+            q, k, v, cos, sin, k_cache, v_cache, k_qp, v_qp, slots, interleaved)
+        q_out = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, interleaved,
+                               k_qparams=k_qp, v_qparams=v_qp)
+        _assert_close(q_out, q_ref)
+
+        # subhadipmitra@, 2026-12-30: compare what the codes stand for, not the codes. A
+        # GPU may fuse the rotation's multiply-add where the reference does not, and a
+        # last-bit change in a rotated value can move a code by one. V is not rotated, so
+        # its codes and qparams must be exact.
+        for cache, qp, ref, qp_ref, bits in ((k_cache, k_qp, k_ref, kq_ref, k_bits),
+                                             (v_cache, v_qp, v_ref, vq_ref, v_bits)):
+            written = slice(11, 11 + T)
+            if bits:
+                step = qp_ref[written, :, :1].float()
+                err = (self._values(cache, qp, bits) - self._values(ref, qp_ref, bits))[written].abs()
+                assert (err <= 1.01 * step + 1e-3).all()
+                torch.testing.assert_close(qp[written], qp_ref[written], rtol=1e-2, atol=1e-3)
+            else:
+                _assert_close(cache[written], ref[written])
+            # Slots that were not asked for keep their sentinel, in the codes and the qparams.
+            for t, r in ((cache, ref), (qp, qp_ref)):
+                if t is not None:
+                    assert torch.equal(t[:11], r[:11]) and torch.equal(t[11 + T:], r[11 + T:])
+        if v_bits:
+            assert torch.equal(v_cache, v_ref) and torch.equal(v_qp, vq_ref)
+
+    @pytest.mark.parametrize("bits", [8, 4])
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_same_bytes_as_fp16_append_then_quantize(self, bits, interleaved):
+        """Never storing FP16 must not change what ends up in the cache."""
+        from triton_kernels.decode_attention import quantize_kv
+        from triton_kernels.rope import rope_kv_append
+
+        T, HQ, HK, D, R = 12, 8, 4, 80, 40
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, R)
+        slots = torch.randperm(T, device=DEVICE)
+        k_fp, _ = self._cache(0, (T,), HK, D)
+        v_fp, _ = self._cache(0, (T,), HK, D)
+        rope_kv_append(q, k, v, cos, sin, k_fp, v_fp, slots, interleaved)
+        k_cache, k_qp = self._cache(bits, (T,), HK, D)
+        v_cache, v_qp = self._cache(bits, (T,), HK, D)
+        rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, interleaved, k_qparams=k_qp, v_qparams=v_qp)
+        for fp, cache, qp in ((k_fp, k_cache, k_qp), (v_fp, v_cache, v_qp)):
+            codes, qparams = quantize_kv(fp, bits)
+            assert torch.equal(cache, codes) and torch.equal(qp, qparams)
+
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_rows_that_stress_the_range_and_the_clamp(self, bits):
+        from triton_kernels.decode_attention import quantize_kv
+        from triton_kernels.rope import rope_kv_append
+
+        # subhadipmitra@, 2026-12-30: three kinds of row that random data never produces.
+        # All-positive rows with a padded tile (D = 80, R = 20): the padding loads as 0 and
+        # must stay out of the row's minimum. Rows spanning a few FP16 subnormals: the step
+        # rounds down by more than half a code, so the top code needs its clamp. Rows whose
+        # step rounds to zero. Position 0 is the identity rotation, which lets K be set too.
+        T, H, D, R = 6, 4, 80, 20
+        q, k, v, _, _ = _inputs(T, H, H, D, R)
+        cos, sin = (t.to(DEVICE) for t in _tables(torch.zeros(T), R))
+        tiny = 2.0 ** -24                                                 # smallest FP16 subnormal
+        k = k.abs() + 1
+        v = v.abs() + 1
+        v[2] = torch.arange(D, device=DEVICE).remainder(2).to(v.dtype) * (17 * tiny)
+        v[3] = torch.arange(D, device=DEVICE).remainder(2).to(v.dtype) * tiny
+        k[4] = v[2]
+        k_fp, _ = self._cache(0, (T,), H, D)
+        v_fp, _ = self._cache(0, (T,), H, D)
+        slots = torch.arange(T, device=DEVICE)
+        rope_kv_append(q, k, v, cos, sin, k_fp, v_fp, slots)
+        assert torch.equal(k_fp, k)
+        k_cache, k_qp = self._cache(bits, (T,), H, D)
+        v_cache, v_qp = self._cache(bits, (T,), H, D)
+        rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, k_qparams=k_qp, v_qparams=v_qp)
+        for fp, cache, qp in ((k_fp, k_cache, k_qp), (v_fp, v_cache, v_qp)):
+            codes, qparams = quantize_kv(fp, bits)
+            assert torch.equal(cache, codes) and torch.equal(qp, qparams)
+        assert (k_qp[:4, :, 1] >= 1).all() and (v_qp[:2, :, 1].float() + (128 if bits == 8 else 0) * v_qp[:2, :, 0].float() >= 0.99).all()
+
+    def test_values_are_within_half_a_step_of_the_rotated_keys(self):
+        from triton_kernels.rope import rope_kv_append
+
+        T, HQ, HK, D = 6, 8, 4, 64
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, D)
+        for bits in (8, 4):
+            k_cache, k_qp = self._cache(bits, (T,), HK, D)
+            v_cache, v_qp = self._cache(bits, (T,), HK, D)
+            rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, torch.arange(T, device=DEVICE),
+                           k_qparams=k_qp, v_qparams=v_qp)
+            k_rot = rope_reference(k, cos, sin).float()
+            for values, target, qp in ((self._values(k_cache, k_qp, bits), k_rot, k_qp),
+                                       (self._values(v_cache, v_qp, bits), v.float(), v_qp)):
+                # Half a step, plus the FP16 rounding of the step and zero themselves.
+                assert ((values - target).abs() <= 0.51 * qp[..., :1].float() + 1e-2).all()
+
+    def test_a_constant_row_is_stored_exactly(self):
+        from triton_kernels.rope import rope_kv_append
+
+        T, H, D = 3, 4, 64
+        q, k, v, cos, sin = _inputs(T, H, H, D, D)
+        v = torch.full_like(v, -2.5)
+        k_cache, _ = self._cache(0, (T,), H, D)
+        v_cache, v_qp = self._cache(4, (T,), H, D)
+        rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, torch.arange(T, device=DEVICE), v_qparams=v_qp)
+        assert torch.equal(self._values(v_cache, v_qp, 4), v.float())
+
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_paged_cache_feeds_decode_attention(self, bits):
+        """Append in codes, then attend over the same cache: the write and read formats agree."""
+        from triton_kernels.decode_attention import decode_attention
+        from triton_kernels.rope import rope_kv_append
+
+        L, HQ, HK, D, block_size = 37, 8, 2, 64, 4
+        q, k, v, cos, sin = _inputs(L, HQ, HK, D, D)
+        k_cache, k_qp = self._cache(bits, (12, block_size), HK, D)
+        v_cache, v_qp = self._cache(bits, (12, block_size), HK, D)
+        block_table = torch.randperm(12, device=DEVICE)[:10].view(1, 10)
+        pos = torch.arange(L, device=DEVICE)
+        slots = block_table[0, pos // block_size] * block_size + pos % block_size
+        q_rot = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, k_qparams=k_qp, v_qparams=v_qp)
+
+        lens = torch.tensor([L], device=DEVICE)
+        out = decode_attention(q_rot[-1:], k_cache, v_cache, block_table, lens, k_qparams=k_qp, v_qparams=v_qp)
+        ref = decode_attention_reference(q_rot[-1:], self._values(k_cache, k_qp, bits),
+                                         self._values(v_cache, v_qp, bits), block_table, lens)
+        _assert_close(out, ref)
+        # And it is close to attention over the unquantized keys and values.
+        k_fp = torch.zeros(12, block_size, HK, D, device=DEVICE, dtype=torch.float16)
+        v_fp = torch.zeros_like(k_fp)
+        k_fp.view(-1, HK, D)[slots] = rope_reference(k, cos, sin)
+        v_fp.view(-1, HK, D)[slots] = v
+        exact = decode_attention_reference(q_rot[-1:], k_fp, v_fp, block_table, lens)
+        assert (out.float() - exact.float()).abs().max() < (0.03 if bits == 8 else 0.4)
+
+    def test_out_of_range_slots_are_skipped(self):
+        from triton_kernels.rope import rope_kv_append
+
+        T, H, D = 4, 4, 64
+        q, k, v, cos, sin = _inputs(T, H, H, D, D)
+        k_buf, kq_buf = self._cache(4, (24,), H, D)
+        v_buf, vq_buf = self._cache(8, (24,), H, D)
+        slots = torch.tensor([-1, 2, 8, 0], device=DEVICE)
+        rope_kv_append(q, k, v, cos, sin, k_buf[8:16], v_buf[8:16], slots,
+                       k_qparams=kq_buf[8:16], v_qparams=vq_buf[8:16])
+        others = [i for i in range(24) if i not in (8 + 2, 8 + 0)]
+        assert (k_buf[others] == 0x5A).all() and (v_buf[others] == 77).all()
+        assert (kq_buf[others] == 7.0).all() and (vq_buf[others] == 7.0).all()
+        codes, qparams = quantize_kv_reference(v[[1, 3]], 8)
+        assert torch.equal(v_buf[[10, 8]], codes) and torch.equal(vq_buf[[10, 8]], qparams)
+
+    def test_every_autotune_config(self, monkeypatch):
+        from triton_kernels.rope import _ROPE_CONFIGS, _rope_kv_append_kernel, rope_kv_append
+
+        T, HQ, HK, D, R = 5, 12, 5, 64, 32
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, R)
+        slots = torch.tensor([3, 0, -1, 7, 1], device=DEVICE)
+        expected = None
+        for cfg in _ROPE_CONFIGS:
+            monkeypatch.setattr(_rope_kv_append_kernel, "configs", [cfg])
+            monkeypatch.setattr(_rope_kv_append_kernel, "cache", {})
+            k_cache, k_qp = self._cache(4, (8,), HK, D)
+            v_cache, v_qp = self._cache(8, (8,), HK, D)
+            rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, k_qparams=k_qp, v_qparams=v_qp)
+            got = (k_cache, k_qp, v_cache, v_qp)
+            expected = got if expected is None else expected
+            assert all(torch.equal(a, b) for a, b in zip(got, expected))
+        ref = rope_kv_append_coded_reference(q, k, v, cos, sin, *self._cache(4, (8,), HK, D)[:1],
+                                             *self._cache(8, (8,), HK, D)[:1],
+                                             self._cache(4, (8,), HK, D)[1], self._cache(8, (8,), HK, D)[1], slots)
+        assert torch.equal(expected[2], ref[2]) and torch.equal(expected[3], ref[4])
+
+    def test_rejects_bad_inputs(self):
+        from triton_kernels.rope import rope_kv_append
+
+        T, H, D = 2, 4, 64
+        q, k, v, cos, sin = _inputs(T, H, H, D, D)
+        slots = torch.arange(T, device=DEVICE)
+        k4, k4_qp = self._cache(4, (8,), H, D)
+        v8, v8_qp = self._cache(8, (8,), H, D)
+        fp, _ = self._cache(0, (8,), H, D)
+        with pytest.raises(ValueError, match="k_qparams must be"):
+            rope_kv_append(q, k, v, cos, sin, k4, fp, slots)                          # codes with nowhere for the scale
+        with pytest.raises(ValueError, match="v_qparams must be"):
+            rope_kv_append(q, k, v, cos, sin, fp, v8, slots, v_qparams=v8_qp[:4])
+        with pytest.raises(ValueError, match="k_cache is floating point"):
+            rope_kv_append(q, k, v, cos, sin, fp, fp.clone(), slots, k_qparams=k4_qp)
+        with pytest.raises(ValueError, match="4-bit codes of 32 bytes"):
+            rope_kv_append(q, k, v, cos, sin, k4[..., :-1], fp, slots, k_qparams=k4_qp)
+        with pytest.raises(ValueError, match="same slots and heads"):
+            rope_kv_append(q, k, v, cos, sin, k4, v8[:4], slots, k_qparams=k4_qp, v_qparams=v8_qp[:4])
+        # The qparams are written in place too, so they may not live in an input's memory.
+        inside_k = k.view(-1)[: 8 * H * 2].view(8, H, 2)
+        with pytest.raises(ValueError, match="share memory"):
+            rope_kv_append(q, k, v, cos, sin, k4, v8, slots, k_qparams=k4_qp, v_qparams=inside_k)
+        # Half-split pairs dim i with i + R / 2; an odd half cannot be packed two to a byte.
+        cos6, sin6 = _tables(torch.arange(T) + 3, 6)
+        with pytest.raises(ValueError, match="multiple of 4"):
+            rope_kv_append(q, k, v, cos6.to(DEVICE), sin6.to(DEVICE), k4, fp, slots, k_qparams=k4_qp)
+        # Interleaved pairs dim 2i with 2i + 1, one byte each, so the same tables are fine there.
+        rope_kv_append(q, k, v, cos6.to(DEVICE), sin6.to(DEVICE), k4, fp, slots, interleaved=True, k_qparams=k4_qp)
+
+    @requires_gpu
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_bf16(self, bits):
+        from triton_kernels.rope import rope_kv_append
+
+        T, HQ, HK, D = 6, 8, 4, 64
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, D, dtype=torch.bfloat16)
+        k_cache, k_qp = self._cache(bits, (T,), HK, D)
+        v_cache, v_qp = self._cache(bits, (T,), HK, D)
+        k_qp, v_qp = k_qp.to(torch.bfloat16), v_qp.to(torch.bfloat16)
+        q_out = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, torch.arange(T, device=DEVICE),
+                               k_qparams=k_qp, v_qparams=v_qp)
+        _assert_close(q_out, rope_reference(q, cos, sin))
+        k_rot = rope_reference(k, cos, sin).float()
+        for values, target, qp in ((self._values(k_cache, k_qp, bits), k_rot, k_qp),
+                                   (self._values(v_cache, v_qp, bits), v.float(), v_qp)):
+            assert ((values - target).abs() <= 0.52 * qp[..., :1].float() + 3e-2).all()
+
+    # subhadipmitra@, 2026-12-30: 4.5 million codes per cache, compared bit for bit. This is
+    # also the test that catches inexact arithmetic on a GPU, which the CPU interpreter
+    # cannot show: with Triton's default division about 1 code in 20,000 was one off, and
+    # with a step computed by division 1 row in 200 had a different 8-bit zero.
+    @requires_gpu
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_more_than_65535_tokens(self, bits):
+        from triton_kernels.decode_attention import quantize_kv
+        from triton_kernels.rope import rope_kv_append
+
+        T, HQ, HK, D = 70_000, 2, 1, 64
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, D)
+        slots = torch.randperm(T, device=DEVICE)
+        k_fp, _ = self._cache(0, (T,), HK, D)
+        v_fp, _ = self._cache(0, (T,), HK, D)
+        rope_kv_append(q, k, v, cos, sin, k_fp, v_fp, slots)
+        k_cache, k_qp = self._cache(bits, (T,), HK, D)
+        v_cache, v_qp = self._cache(bits, (T,), HK, D)
+        rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, k_qparams=k_qp, v_qparams=v_qp)
+        for fp, cache, qp in ((k_fp, k_cache, k_qp), (v_fp, v_cache, v_qp)):
+            codes, qparams = quantize_kv(fp, bits)
+            assert torch.equal(cache, codes) and torch.equal(qp, qparams)

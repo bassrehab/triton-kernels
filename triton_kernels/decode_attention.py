@@ -399,13 +399,17 @@ def quantize_kv(cache: torch.Tensor, bits: int = 4) -> Tuple[torch.Tensor, torch
     low, high = (-128, 127) if bits == 8 else (0, 15)
     x = cache.float()
     lo, hi = x.amin(dim=-1, keepdim=True), x.amax(dim=-1, keepdim=True)
-    step = (hi - lo) / (high - low)
+    # subhadipmitra@, 2026-12-30: times a constant, not divided by one, so that
+    # `rope_kv_append` can reproduce the step bit for bit. See _store_qparams in rope.py.
+    step = (hi - lo) * (1.0 / (high - low))
     # subhadipmitra@, 2026-12-30: round the step and offset to their stored dtype before
     # choosing codes, so the codes are the best ones for the numbers the kernel will read.
     qparams = torch.cat([step, lo - low * step], dim=-1).to(cache.dtype)
     step, zero = qparams[..., :1].float(), qparams[..., 1:].float()
     # A constant row has step 0; its codes do not matter and the value is the offset.
-    codes = ((x - zero) / step.clamp_min(1e-30)).round_().clamp_(low, high)
+    # subhadipmitra@, 2026-12-30: floor(x + 0.5), not round(): torch rounds ties to even,
+    # and `rope_kv_append`, which writes this format from a kernel, has only floor.
+    codes = ((x - zero) / step.clamp_min(1e-30)).add_(0.5).floor_().clamp_(low, high)
     if bits == 8:
         return codes.to(torch.int8), qparams
     codes = codes.to(torch.uint8)
