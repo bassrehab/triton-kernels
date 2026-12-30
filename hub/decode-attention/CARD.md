@@ -60,7 +60,7 @@ out = attn.decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_
                             k_qparams=k_qparams, v_qparams=v_qparams)
 ```
 
-[`bassrehab/rope`](https://huggingface.co/bassrehab/rope) writes this format directly:
+[`bassrehab/rope`](https://huggingface.co/kernels/bassrehab/rope) writes this format directly:
 its `rope_kv_append` takes the same `k_qparams` and `v_qparams` and stores rotated K and V
 as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
 
