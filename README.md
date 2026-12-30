@@ -37,12 +37,13 @@ Custom kernels help by:
 
 ## On the Hugging Face Kernel Hub
 
-Three kernels are published on the [Hugging Face Kernel Hub](https://huggingface.co/kernels)
+Four kernels are published on the [Hugging Face Kernel Hub](https://huggingface.co/kernels)
 as cross-platform universal (pure-Triton) kernels, loadable directly with no install:
 
 - **[bassrehab/moe-dispatch](https://huggingface.co/kernels/bassrehab/moe-dispatch)** - fused MoE dispatch (router + top-k gating + grouped expert GEMM), validated on NVIDIA A100 and AMD MI300X.
 - **[bassrehab/w4a16](https://huggingface.co/kernels/bassrehab/w4a16)** - 4-bit weight-only GEMM that beats cuBLAS FP16 in the decode regime (1.2-1.3x), validated on A100.
 - **[bassrehab/rope](https://huggingface.co/kernels/bassrehab/rope)** - fused RoPE + KV-cache append, 4.5-8.0x faster than the equivalent PyTorch ops, validated on A100.
+- **[bassrehab/decode-attention](https://huggingface.co/kernels/bassrehab/decode-attention)** - decode attention over a paged KV cache in FP16, 8-bit or 4-bit codes, 1.1-3.8x faster than the best PyTorch formulation, validated on A100.
 
 ```python
 from kernels import get_kernel
@@ -51,6 +52,7 @@ from kernels import get_kernel
 moe = get_kernel("bassrehab/moe-dispatch", version=1, trust_remote_code=True)
 w4a16 = get_kernel("bassrehab/w4a16", version=1, trust_remote_code=True)
 rope = get_kernel("bassrehab/rope", version=1, trust_remote_code=True)
+attn = get_kernel("bassrehab/decode-attention", version=1, trust_remote_code=True)
 ```
 
 ## Installation
