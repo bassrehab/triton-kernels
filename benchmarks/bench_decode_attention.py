@@ -10,7 +10,13 @@ favour:
     paged cache actually costs per decode step.
   - flash-attn: `flash_attn_func`, when the package is installed.
 
+A cache of 8-bit or 4-bit codes is timed with `--kv-bits`. The PyTorch baselines then get
+the dequantized values in FP16, so every variant computes the same attention and only the
+storage differs. `--compare-formats` times the kernel on all three formats side by side.
+
     python benchmarks/bench_decode_attention.py
+    python benchmarks/bench_decode_attention.py --kv-bits 4
+    python benchmarks/bench_decode_attention.py --compare-formats
     python benchmarks/bench_decode_attention.py --sweep-splits --shapes llama3-8b
 """
 import argparse
@@ -23,7 +29,7 @@ import triton.testing
 
 from benchmarks.bench_rope import copy_bandwidth
 from benchmarks.utils import get_gpu_specs
-from triton_kernels.decode_attention import _BLOCK_G, decode_attention, default_num_splits
+from triton_kernels.decode_attention import _BLOCK_G, decode_attention, default_num_splits, quantize_kv
 
 try:
     from flash_attn import flash_attn_func
@@ -41,13 +47,42 @@ BLOCK_SIZE = 16                     # vLLM's default cache block size
 EXPANDED_KV_BUDGET = 12e9           # bytes; skip the SDPA baseline when its expanded KV exceeds this
 
 
-def traffic(B: int, HQ: int, HK: int, D: int, L: int, elem: int = 2) -> Tuple[int, int]:
-    """(bytes that must move, FLOPs) for one decode step: K and V read once, q in, out out."""
-    return 2 * B * L * HK * D * elem + 2 * B * HQ * D * elem, 4 * B * HQ * L * D
+QPARAM_BYTES = 4                    # FP16 step and offset per cached token and KV head
+FORMAT_NAMES = {0: "FP16", 8: "8-bit", 4: "4-bit"}
+
+
+def traffic(B: int, HQ: int, HK: int, D: int, L: int, bits: int = 0) -> Tuple[int, int]:
+    """(bytes that must move, FLOPs) for one decode step: K and V read once, q in, out out.
+
+    `bits` is 0 for an FP16 cache, or the code width. A coded cache also reads the step
+    and offset of every token.
+    """
+    per_token = D * 2 if bits == 0 else D * bits // 8 + QPARAM_BYTES
+    return 2 * B * L * HK * per_token + 2 * B * HQ * D * 2, 4 * B * HQ * L * D
+
+
+def quantize_cache(cache: torch.Tensor, bits: int, chunk_blocks: int = 8192):
+    """`quantize_kv` over a large cache, a few thousand blocks at a time to bound memory.
+
+    Returns (codes, qparams, values): `values` is the FP16 cache the codes stand for, which
+    is what the baselines read.
+    """
+    codes, qparams = [], []
+    for i in range(0, cache.shape[0], chunk_blocks):
+        part = cache[i:i + chunk_blocks]
+        c, qp = quantize_kv(part, bits)
+        if bits == 4:
+            c_all = torch.stack([c & 0xF, c >> 4], dim=-1).flatten(-2)
+        else:
+            c_all = c
+        part.copy_(c_all.float() * qp[..., :1].float() + qp[..., 1:].float())       # dequantize in place
+        codes.append(c)
+        qparams.append(qp)
+    return torch.cat(codes), torch.cat(qparams), cache
 
 
 def make_case(B: int, HQ: int, HK: int, D: int, L: int, layout: str, dev: str = "cuda"):
-    """Queries and a paged cache holding B sequences of L tokens each."""
+    """Queries and an FP16 paged cache holding B sequences of L tokens each."""
     torch.manual_seed(0)
     blocks_per_seq = triton.cdiv(L, BLOCK_SIZE)
     num_blocks = B * blocks_per_seq
@@ -79,13 +114,25 @@ def torch_matmul(q: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor, scale: flo
 
 
 def bench_case(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattered", dev: str = "cuda",
-               num_splits: Optional[int] = None, baselines: bool = True) -> Dict[str, float]:
+               num_splits: Optional[int] = None, baselines: bool = True, bits: int = 0) -> Dict[str, float]:
     """Time every variant for one shape. Milliseconds keyed by variant; NaN where one cannot run."""
     q, k_cache, v_cache, table, lens = make_case(B, HQ, HK, D, L, layout, dev)
     scale = D ** -0.5
-    variants: Dict[str, Callable[[], torch.Tensor]] = {
-        "ours": lambda: decode_attention(q, k_cache, v_cache, table, lens, max_seq_len=L, num_splits=num_splits),
-    }
+    if bits == 0:
+        variants: Dict[str, Callable[[], torch.Tensor]] = {
+            "ours": lambda: decode_attention(q, k_cache, v_cache, table, lens, max_seq_len=L, num_splits=num_splits),
+        }
+    else:
+        # subhadipmitra@, 2026-12-30: k_cache and v_cache become the dequantized values, so
+        # the baselines below attend over exactly what the codes stand for.
+        k_codes, k_qp, k_cache = quantize_cache(k_cache, bits)
+        v_codes, v_qp, v_cache = quantize_cache(v_cache, bits)
+        variants = {
+            "ours": lambda: decode_attention(q, k_codes, v_codes, table, lens, max_seq_len=L, num_splits=num_splits,
+                                             k_qparams=k_qp, v_qparams=v_qp),
+        }
+        if not baselines:
+            del k_cache, v_cache
     kc = vc = ke = ve = None
     if baselines:
         kc, vc = contiguous_kv(k_cache, table, L), contiguous_kv(v_cache, table, L)
@@ -119,6 +166,25 @@ def bench_case(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattere
     return out
 
 
+def bench_formats(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattered",
+                  dev: str = "cuda") -> Dict[int, float]:
+    """Time the kernel on the same data stored as FP16, 8-bit and 4-bit. Milliseconds keyed by bits."""
+    q, k_cache, v_cache, table, lens = make_case(B, HQ, HK, D, L, layout, dev)
+    out: Dict[int, float] = {}
+    out[0] = triton.testing.do_bench(
+        lambda: decode_attention(q, k_cache, v_cache, table, lens, max_seq_len=L))
+    for bits in (8, 4):
+        # Quantize from the original FP16 data each time, not from the other format's values.
+        k_codes, k_qp = zip(*(quantize_kv(k_cache[i:i + 8192], bits) for i in range(0, k_cache.shape[0], 8192)))
+        v_codes, v_qp = zip(*(quantize_kv(v_cache[i:i + 8192], bits) for i in range(0, v_cache.shape[0], 8192)))
+        kc, kq, vc, vq = torch.cat(k_codes), torch.cat(k_qp), torch.cat(v_codes), torch.cat(v_qp)
+        del k_codes, k_qp, v_codes, v_qp
+        out[bits] = triton.testing.do_bench(
+            lambda: decode_attention(q, kc, vc, table, lens, max_seq_len=L, k_qparams=kq, v_qparams=vq))
+        del kc, kq, vc, vq
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shapes", nargs="*", default=list(SHAPES), choices=list(SHAPES))
@@ -126,13 +192,19 @@ def main() -> None:
     ap.add_argument("--batches", default="1,8")
     ap.add_argument("--layout", default="scattered", choices=["scattered", "sequential"])
     ap.add_argument("--sweep-splits", action="store_true", help="time the kernel at each split count")
+    ap.add_argument("--kv-bits", type=int, default=0, choices=[0, 8, 4],
+                    help="store K and V as codes of this width (0 = FP16)")
+    ap.add_argument("--compare-formats", action="store_true", help="time the kernel on FP16, 8-bit and 4-bit caches")
     args = ap.parse_args()
+    bits = args.kv_bits
     contexts = [int(x) for x in args.contexts.split(",")]
     batches = [int(x) for x in args.batches.split(",")]
 
     specs = get_gpu_specs()
     peak, ceiling = specs.memory_bandwidth_gb_s, copy_bandwidth()
-    print(f"{specs.name}  |  triton {triton.__version__}  |  FP16  |  block_size {BLOCK_SIZE}  |  {args.layout} pages")
+    kv_name = "FP16, 8-bit and 4-bit" if args.compare_formats else FORMAT_NAMES[bits]
+    print(f"{specs.name}  |  triton {triton.__version__}  |  {kv_name} KV, FP16 queries  |  "
+          f"block_size {BLOCK_SIZE}  |  {args.layout} pages")
     print(f"peak {peak:.0f} GB/s, plain copy reaches {ceiling:.0f} GB/s ({100 * ceiling / peak:.0f}%)"
           f"  |  flash-attn {'available' if flash_attn_func else 'not installed'}")
 
@@ -141,11 +213,22 @@ def main() -> None:
         for B in batches:
             rows = B * HK * triton.cdiv(HQ // HK, _BLOCK_G)
             print(f"\n{name}  (q_heads={HQ}, kv_heads={HK}, head_dim={D})  batch={B}")
+            if args.compare_formats:
+                print(f"  {'L':>7} | {'FP16 ms':>8} {'8-bit ms':>9} {'4-bit ms':>9} | {'8-bit':>6} {'4-bit':>6} | "
+                      f"{'GB/s FP16':>9} {'8-bit':>6} {'4-bit':>6} | {'%copy FP16':>10} {'8-bit':>6} {'4-bit':>6}")
+                for L in contexts:
+                    ms = bench_formats(B, HQ, HK, D, L, args.layout)
+                    bw = {b: traffic(B, HQ, HK, D, L, b)[0] / (ms[b] * 1e-3) / 1e9 for b in ms}
+                    print(f"  {L:>7} | {ms[0]:>8.4f} {ms[8]:>9.4f} {ms[4]:>9.4f} | "
+                          f"{ms[0] / ms[8]:>5.2f}x {ms[0] / ms[4]:>5.2f}x | "
+                          f"{bw[0]:>9.0f} {bw[8]:>6.0f} {bw[4]:>6.0f} | "
+                          f"{100 * bw[0] / ceiling:>9.0f}% {100 * bw[8] / ceiling:>5.0f}% {100 * bw[4] / ceiling:>5.0f}%")
+                continue
             if args.sweep_splits:
                 counts = [1, 2, 4, 8, 16, 32, 64, 128, 256]
                 print(f"  {'L':>7} | " + " ".join(f"{'S=' + str(c):>8}" for c in counts) + " | default  best")
                 for L in contexts:
-                    ms = [bench_case(B, HQ, HK, D, L, args.layout, num_splits=c, baselines=False)["ours"]
+                    ms = [bench_case(B, HQ, HK, D, L, args.layout, num_splits=c, baselines=False, bits=bits)["ours"]
                           if c <= triton.cdiv(L, 64) else float("nan") for c in counts]
                     best = min((m, c) for m, c in zip(ms, counts) if m == m)[1]
                     print(f"  {L:>7} | " + " ".join(f"{m:>8.4f}" for m in ms)
@@ -154,8 +237,8 @@ def main() -> None:
             print(f"  {'L':>7} | {'ours(ms)':>9} {'S':>4} | {'vs matmul':>9} {'vs SDPA':>8} {'vs paged':>9} "
                   f"{'vs flash':>9} | {'GB/s':>6} {'%peak':>6} {'%copy':>6}")
             for L in contexts:
-                ms = bench_case(B, HQ, HK, D, L, args.layout)
-                nbytes, _ = traffic(B, HQ, HK, D, L)
+                ms = bench_case(B, HQ, HK, D, L, args.layout, bits=bits)
+                nbytes, _ = traffic(B, HQ, HK, D, L, bits)
                 bw = nbytes / (ms["ours"] * 1e-3) / 1e9
 
                 def ratio(key: str) -> str:
@@ -165,8 +248,13 @@ def main() -> None:
                 print(f"  {L:>7} | {ms['ours']:>9.4f} {default_num_splits(rows, L):>4} | {ratio('torch_matmul'):>9} "
                       f"{ratio('torch_sdpa'):>8} {ratio('torch_paged'):>9} {ratio('flash_attn'):>9} | "
                       f"{bw:>6.0f} {100 * bw / peak:>5.0f}% {100 * bw / ceiling:>5.0f}%")
-    print("\nSpeedups are baseline time / our time. matmul, SDPA and flash-attn get a pre-gathered, "
-          "contiguous KV; paged includes gathering the pages.")
+    if args.compare_formats:
+        print("\nSpeedups are FP16 time / coded time, same kernel. GB/s counts the bytes each format reads, "
+              "including 4 bytes of step and offset per cached token.")
+    elif not args.sweep_splits:
+        print("\nSpeedups are baseline time / our time. matmul, SDPA and flash-attn get a pre-gathered, "
+              "contiguous KV; paged includes gathering the pages."
+              + ("" if bits == 0 else " The baselines read the dequantized values in FP16."))
 
 
 if __name__ == "__main__":

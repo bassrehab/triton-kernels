@@ -12,7 +12,11 @@ import os
 import pytest
 import torch
 
-from reference.decode_attention_reference import decode_attention_reference
+from reference.decode_attention_reference import (
+    decode_attention_reference,
+    dequantize_kv_reference,
+    quantize_kv_reference,
+)
 
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 DEVICE = "cuda" if torch.cuda.is_available() and not INTERPRET else "cpu"
@@ -54,6 +58,18 @@ def _assert_close(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
 
 
+def _coded(cache, bits):
+    """A cache in one of the kernel's formats, and the FP32 values that format stands for.
+
+    bits = 0 leaves the cache in floating point. The kernel is checked against attention
+    over the dequantized values, so these tests measure the kernel and not the quantizer.
+    """
+    if bits == 0:
+        return cache, None, cache
+    codes, qparams = quantize_kv_reference(cache, bits)
+    return codes, qparams, dequantize_kv_reference(codes, qparams, bits)
+
+
 class TestDecodeAttentionReference:
     """Properties that define attention, checked on the reference itself (CPU)."""
 
@@ -84,6 +100,31 @@ class TestDecodeAttentionReference:
         full = decode_attention_reference(
             q, k.repeat_interleave(4, dim=2), v.repeat_interleave(4, dim=2), table, lens)
         torch.testing.assert_close(decode_attention_reference(q, k, v, table, lens), full)
+
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_quantized_values_are_within_half_a_step(self, bits):
+        torch.manual_seed(0)
+        x = torch.randn(5, 3, 2, 32, dtype=torch.float16) * 3
+        codes, qparams = quantize_kv_reference(x, bits)
+        assert codes.dtype == (torch.int8 if bits == 8 else torch.uint8)
+        assert codes.shape == (5, 3, 2, 32 if bits == 8 else 16)
+        assert qparams.shape == (5, 3, 2, 2) and qparams.dtype == torch.float16
+        err = (dequantize_kv_reference(codes, qparams, bits) - x.float()).abs()
+        # Half a step, plus the rounding of the step and offset themselves to FP16.
+        assert (err <= 0.51 * qparams[..., :1].float() + 1e-2).all()
+
+    def test_4_bit_packing_puts_even_elements_in_the_low_nibble(self):
+        x = torch.tensor([[0.0, 15.0, 3.0, 9.0]])                         # step 1, zero 0
+        codes, qparams = quantize_kv_reference(x, 4)
+        assert codes.tolist() == [[0xF0, 0x93]]
+        assert qparams.tolist() == [[1.0, 0.0]]
+        torch.testing.assert_close(dequantize_kv_reference(codes, qparams, 4), x)
+
+    def test_a_constant_row_survives_quantization(self):
+        x = torch.full((2, 8), -2.5)
+        codes, qparams = quantize_kv_reference(x, 4)
+        assert not codes.any()
+        torch.testing.assert_close(dequantize_kv_reference(codes, qparams, 4), x)
 
 
 @requires_triton
@@ -140,6 +181,100 @@ class TestDecodeAttentionKernel:
         out = decode_attention(q, k, v, bad, lens)
         _assert_close(out, decode_attention_reference(q, k, v, table, torch.tensor([16], device=DEVICE)))
 
+    @pytest.mark.parametrize("k_bits,v_bits", [(8, 8), (4, 4), (4, 8), (8, 4), (4, 0), (0, 4)])
+    @pytest.mark.parametrize("B,HQ,HK,D,seq_lens,block_size,num_splits", [
+        (2, 8, 2, 64, [37, 5], 4, 3),           # GQA 4:1, an empty split
+        (2, 12, 4, 80, [29, 64], 4, 5),         # head dim not a power of two, nor a multiple of 32
+        (1, 8, 2, 128, [300], 16, 8),           # several tiles per split
+        (2, 32, 1, 64, [40, 9], 8, 2),          # MQA: two query tiles
+        (2, 4, 2, 32, [33, 20], 16, 2),         # a head dim narrower than one 4-bit tensor-core tile
+        (1, 4, 4, 16, [40], 8, 2),              # and narrower than an 8-bit one
+    ])
+    def test_coded_cache_matches_reference(self, k_bits, v_bits, B, HQ, HK, D, seq_lens, block_size, num_splits):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(B, HQ, HK, D, seq_lens, block_size)
+        k_codes, k_qp, k_values = _coded(k, k_bits)
+        v_codes, v_qp, v_values = _coded(v, v_bits)
+        out = decode_attention(q, k_codes, v_codes, table, lens, num_splits=num_splits,
+                               k_qparams=k_qp, v_qparams=v_qp)
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens))
+
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_coded_cache_with_offsets_and_small_steps(self, bits):
+        """Rows far from zero, and rows with a tiny range, where the scale and offset terms dominate."""
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(2, 8, 2, 64, [50, 23], 4)
+        # subhadipmitra@, 2026-12-30: random data centred on zero would pass with the offset
+        # term dropped or the steps mixed up between tokens. Give every token its own offset
+        # and its own range, from 1e-3 to 3.
+        spread = torch.logspace(-3, 0.5, k.shape[0] * k.shape[1], device=k.device).view(k.shape[0], k.shape[1], 1, 1)
+        shift = torch.linspace(-4, 4, k.shape[2] * k.shape[0], device=k.device).view(k.shape[0], 1, k.shape[2], 1)
+        k = (k.float() * spread.flip(0) + shift).to(k.dtype)
+        v = (v.float() * spread + shift.flip(0)).to(v.dtype)
+        k_codes, k_qp, k_values = _coded(k, bits)
+        v_codes, v_qp, v_values = _coded(v, bits)
+        out = decode_attention(q, k_codes, v_codes, table, lens, num_splits=3, k_qparams=k_qp, v_qparams=v_qp)
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens))
+
+    @pytest.mark.parametrize("k_bits,v_bits", [(8, 8), (4, 4)])
+    def test_coded_cache_rounding_error_is_small(self, k_bits, v_bits):
+        """The kernel rounds the query and the weights to 15 bits; that must stay far below 1e-2."""
+        from triton_kernels.decode_attention import decode_attention
+
+        # subhadipmitra@, 2026-12-30: an FP32 query gives an FP32 output, so the FP16
+        # rounding of the output (about 1e-3 here) does not hide the kernel's own error.
+        q, k, v, table, lens = _case(2, 8, 2, 128, [200, 77], 16)
+        k_codes, k_qp, k_values = _coded(k, k_bits)
+        v_codes, v_qp, v_values = _coded(v, v_bits)
+        out = decode_attention(q.float(), k_codes, v_codes, table, lens, num_splits=3,
+                               k_qparams=k_qp, v_qparams=v_qp)
+        assert out.dtype == torch.float32
+        torch.testing.assert_close(out, decode_attention_reference(q.float(), k_values, v_values, table, lens),
+                                   rtol=0, atol=1e-3)
+
+    @pytest.mark.parametrize("bits", [0, 8, 4])
+    def test_bad_blocks_and_empty_sequences_in_every_format(self, bits):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(3, 8, 2, 64, [24, 0, 12])
+        k_codes, k_qp, k_values = _coded(k, bits)
+        v_codes, v_qp, v_values = _coded(v, bits)
+        bad = table.clone()
+        bad[0, -1] = -1
+        bad[0, 0] = k.shape[0] + 5                                        # the first tile starts masked
+        # subhadipmitra@, 2026-12-30: a sequence with tokens but no readable block. Its
+        # masked tokens must contribute nothing, including through the V offsets.
+        bad[2] = -1
+        keep = table.clone()
+        keep[0, :4] = table[0, 1:5]                                       # sequence 0 keeps tokens 4..19
+        out = decode_attention(q, k_codes, v_codes, bad, lens, k_qparams=k_qp, v_qparams=v_qp)
+        assert not out[1].any() and not out[2].any()
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, keep,
+                                                      torch.tensor([16, 0, 0], device=DEVICE)))
+
+    def test_quantize_kv_matches_the_reference_quantizer(self):
+        from triton_kernels.decode_attention import quantize_kv
+
+        _, k, _, _, _ = _case(2, 8, 2, 64, [20, 9])
+        for bits in (8, 4):
+            codes, qparams = quantize_kv(k, bits)
+            ref_codes, ref_qparams = quantize_kv_reference(k, bits)
+            assert torch.equal(codes, ref_codes) and torch.equal(qparams, ref_qparams)
+
+    def test_quantized_attention_is_close_to_fp16(self):
+        """Loose end-to-end check that the codes mean what the cache held."""
+        from triton_kernels.decode_attention import decode_attention, quantize_kv
+
+        q, k, v, table, lens = _case(2, 8, 2, 64, [60, 31])
+        fp16 = decode_attention_reference(q, k, v, table, lens).float()
+        for bits, tol in ((8, 0.02), (4, 0.3)):
+            k_codes, k_qp = quantize_kv(k, bits)
+            v_codes, v_qp = quantize_kv(v, bits)
+            out = decode_attention(q, k_codes, v_codes, table, lens, k_qparams=k_qp, v_qparams=v_qp).float()
+            assert (out - fp16).abs().max() < tol
+
     # subhadipmitra@, 2026-12-30: GPU only. Triton's CPU interpreter keeps BF16 as raw
     # 16-bit integers and its tl.dot multiplies those integers, so it cannot check a
     # BF16 matrix product. FP16 goes through the same code path and does run there.
@@ -151,6 +286,18 @@ class TestDecodeAttentionKernel:
         out = decode_attention(q, k, v, table, lens)
         assert out.dtype == torch.bfloat16
         _assert_close(out, decode_attention_reference(q, k, v, table, lens))
+
+    @requires_gpu
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_bf16_query_over_coded_cache(self, bits):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(2, 8, 2, 64, [30, 12], dtype=torch.bfloat16)
+        k_codes, k_qp, k_values = _coded(k, bits)
+        v_codes, v_qp, v_values = _coded(v, bits)
+        out = decode_attention(q, k_codes, v_codes, table, lens, k_qparams=k_qp, v_qparams=v_qp)
+        assert out.dtype == torch.bfloat16
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens))
 
     def test_every_autotune_config(self, monkeypatch):
         """Autotune only returns the fastest config, so a broken slower one would hide."""
@@ -173,14 +320,28 @@ class TestDecodeAttentionKernel:
             decode_attention(q, k.transpose(0, 1), v.transpose(0, 1), table, lens)
         with pytest.raises(ValueError, match="integer tensor"):
             decode_attention(q, k, v, table.float(), lens)
+        codes, qparams = quantize_kv_reference(k, 4)
+        with pytest.raises(ValueError, match="k_qparams must be"):
+            decode_attention(q, codes, v, table, lens)                    # codes without a scale
+        with pytest.raises(ValueError, match="k_qparams must be"):
+            decode_attention(q, codes, v, table, lens, k_qparams=qparams[:-1])
+        with pytest.raises(ValueError, match="k_cache is floating point"):
+            decode_attention(q, k, v, table, lens, k_qparams=qparams)
+        with pytest.raises(ValueError, match="4-bit codes of 32 bytes"):
+            decode_attention(q, codes[..., :-1], v, table, lens, k_qparams=qparams)
+        with pytest.raises(ValueError, match="4-bit codes of 32 bytes"):
+            decode_attention(q, codes.int(), v, table, lens, k_qparams=qparams)
 
     @requires_gpu
-    def test_long_context(self):
+    @pytest.mark.parametrize("bits", [0, 8, 4])
+    def test_long_context(self, bits):
         from triton_kernels.decode_attention import decode_attention
 
         q, k, v, table, lens = _case(1, 32, 8, 128, [100_000], 16)
-        _assert_close(decode_attention(q, k, v, table, lens),
-                      decode_attention_reference(q, k, v, table, lens))
+        k_codes, k_qp, k_values = _coded(k, bits)
+        v_codes, v_qp, v_values = _coded(v, bits)
+        _assert_close(decode_attention(q, k_codes, v_codes, table, lens, k_qparams=k_qp, v_qparams=v_qp),
+                      decode_attention_reference(q, k_values, v_values, table, lens))
 
     @requires_gpu
     def test_cache_offsets_past_2_31_elements(self):
