@@ -15,9 +15,13 @@ reading a paged cache that FlashAttention cannot read directly.
 
 The cache can also be stored as 8-bit or 4-bit codes, which is 1.9x or 3.8x less memory.
 The kernel reads the codes directly, on integer tensor cores. With 8 sequences and 32k or
-more tokens a 4-bit cache is 1.12-1.32x faster than FP16; with one sequence it is about
-level. It stays well short of its own bandwidth bound: see
-[Quantized KV cache](#quantized-kv-cache-8-bit-and-4-bit).
+more tokens a 4-bit cache is 1.33-1.47x faster than FP16 on Triton 3.9.0 (1.12-1.32x on
+Triton 3.0.0); with one sequence it is about level on GQA shapes. It stays well short of
+its own bandwidth bound: see [Quantized KV cache](#quantized-kv-cache-8-bit-and-4-bit).
+
+Everything here was measured on two software stacks, and each number says which:
+Triton 3.0.0 with PyTorch 2.4.1, and Triton 3.9.0 with PyTorch 2.16.0, which is what
+`pip install torch` gave in December 2026. See [Triton versions](#triton-versions).
 
 ```python
 import torch
@@ -125,6 +129,19 @@ Across all 24 points:
 Two passes agree within 0.7% at every point. Scattered pages cost nothing measurable:
 against sequential pages the kernel ran between 4% faster and 6% slower.
 
+### Triton versions
+
+The tables above are from Triton 3.0.0 with PyTorch 2.4.1. On Triton 3.9.0 with PyTorch
+2.16.0, same card:
+
+- **Long contexts are unchanged.** At 32,768 tokens and above the kernel takes 0.95-1.01x
+  of its Triton 3.0.0 time, and reaches the same 79-88% and 86-90% of peak bandwidth.
+- **Launch-bound calls are slower.** With one sequence and 2,048 tokens a call takes 60-67
+  microseconds, against 28-50 on Triton 3.0.0.
+- **Against PyTorch**: 1.10-3.75x over torch matmul, as before. PyTorch's own paged path
+  got faster, so that ratio is 3.0-7.9x, down from 3.8-14.6x.
+- FlashAttention was not rebuilt for PyTorch 2.16.0, so that column was not remeasured.
+
 ## Roofline analysis
 
 ![Decode attention roofline, batch 8](figures/decode_attention_roofline.png)
@@ -196,56 +213,64 @@ nothing here is a comparison with one. Triton does not compile the FP8 E4M3 type
 
 ### Results
 
-A100-SXM4-80GB, Triton 3.0.0, block size 16, scattered pages. Same kernel, same data, three
-cache formats. Speedup is FP16 time divided by coded time.
+A100-SXM4-80GB, block size 16, scattered pages. Same kernel, same data, three cache
+formats. Speedup is FP16 time divided by coded time. The Triton version matters here, so
+both are given; the times are from Triton 3.9.0 with PyTorch 2.16.0.
 
 llama3-8b (32 query heads, 8 KV heads):
 
-| Sequences | Context | FP16 | 8-bit | 4-bit | 8-bit speedup | 4-bit speedup |
-|---|---|---|---|---|---|---|
-| 1 | 8,192 | 0.059 ms | 0.057 ms | 0.055 ms | 1.03x | 1.08x |
-| 1 | 32,768 | 0.131 ms | 0.131 ms | 0.119 ms | 1.00x | 1.10x |
-| 1 | 131,072 | 0.393 ms | 0.411 ms | 0.385 ms | 0.96x | 1.02x |
-| 8 | 8,192 | 0.217 ms | 0.206 ms | 0.182 ms | 1.05x | 1.19x |
-| 8 | 32,768 | 0.668 ms | 0.611 ms | 0.515 ms | 1.09x | 1.30x |
-| 8 | 131,072 | 2.424 ms | 2.198 ms | 1.832 ms | 1.10x | 1.32x |
+| Sequences | Context | FP16 | 8-bit | 4-bit | 8-bit speedup | 4-bit speedup | 4-bit on Triton 3.0.0 |
+|---|---|---|---|---|---|---|---|
+| 1 | 8,192 | 0.070 ms | 0.074 ms | 0.076 ms | 0.94x | 0.92x | 1.08x |
+| 1 | 32,768 | 0.126 ms | 0.127 ms | 0.120 ms | 0.99x | 1.05x | 1.10x |
+| 1 | 131,072 | 0.388 ms | 0.418 ms | 0.383 ms | 0.93x | 1.01x | 1.02x |
+| 8 | 8,192 | 0.209 ms | 0.200 ms | 0.159 ms | 1.05x | 1.31x | 1.19x |
+| 8 | 32,768 | 0.661 ms | 0.569 ms | 0.456 ms | 1.16x | 1.45x | 1.30x |
+| 8 | 131,072 | 2.417 ms | 2.056 ms | 1.646 ms | 1.18x | 1.47x | 1.32x |
 
-At 131,072 tokens, across shapes:
+At 131,072 tokens, across shapes, on Triton 3.9.0:
 
-| Shape (Q / KV heads) | Sequences | 8-bit speedup | 4-bit speedup | 4-bit, % of plain-copy bandwidth |
-|---|---|---|---|---|
-| llama3-8b (32 / 8) | 1 | 0.96x | 1.02x | 21% |
-| llama3-70b (64 / 8) | 1 | 0.95x | 1.01x | 21% |
-| llama2-7b (32 / 32) | 1 | 0.91x | 1.02x | 26% |
-| llama3-8b (32 / 8) | 8 | 1.10x | 1.32x | 35% |
-| llama3-70b (64 / 8) | 8 | 1.10x | 1.32x | 35% |
-| llama2-7b (32 / 32) | 8 | 1.01x | 1.12x | 31% |
+| Shape (Q / KV heads) | Sequences | 8-bit speedup | 4-bit speedup | 4-bit, % of plain-copy bandwidth | 4-bit on Triton 3.0.0 |
+|---|---|---|---|---|---|
+| llama3-8b (32 / 8) | 1 | 0.93x | 1.01x | 21% | 1.02x |
+| llama3-70b (64 / 8) | 1 | 0.94x | 1.02x | 21% | 1.01x |
+| llama2-7b (32 / 32) | 1 | 1.05x | 1.33x | 34% | 1.02x |
+| llama3-8b (32 / 8) | 8 | 1.18x | 1.47x | 39% | 1.32x |
+| llama3-70b (64 / 8) | 8 | 1.18x | 1.47x | 39% | 1.32x |
+| llama2-7b (32 / 32) | 8 | 1.03x | 1.34x | 37% | 1.12x |
 
 Across all 24 points:
 
-- **4-bit**: 0.84-1.32x. With eight sequences and 32,768 or more tokens it is 1.12-1.32x
-  (1.30-1.32x on the GQA shapes). With one sequence at those lengths it is 0.97-1.10x.
-- **8-bit**: 0.74-1.10x. With eight sequences and 32,768 or more tokens it is 1.01-1.10x;
-  with one sequence it is 0.88-1.00x, so slightly slower than FP16.
-- At 2,048 tokens with one sequence the call is launch-bound, and a coded cache is level
-  or slower (0.74-1.02x).
-- **Against FlashAttention** reading the same values in FP16, the 4-bit kernel is
-  1.02-1.32x on the GQA shapes with eight sequences and 0.89-1.36x with one.
+| | Triton 3.9.0 | Triton 3.0.0 |
+|---|---|---|
+| 4-bit, 8 sequences, 32,768+ tokens | 1.33-1.47x | 1.12-1.32x |
+| 4-bit, 1 sequence, 32,768+ tokens | 1.01-1.05x on GQA shapes, 1.27-1.33x on llama2-7b | 0.97-1.10x |
+| 8-bit, 8 sequences, 32,768+ tokens | 1.03-1.18x | 1.01-1.10x |
+| 8-bit, 1 sequence, 32,768+ tokens | 0.93-1.05x | 0.88-1.00x |
+| 4-bit, all 24 points | 0.88-1.47x | 0.84-1.32x |
+| 8-bit, all 24 points | 0.92-1.18x | 0.74-1.10x |
 
-Two passes agree within 2% at every point of 32,768 tokens or more. The split rule was
-re-swept for coded caches and was not changed; it is within 9% of the best count from
-8,192 tokens up. The FP16 path is unchanged by this work: 22 of its 24 points are
-within 2% of the earlier run, and the other two are 30-microsecond launch-bound calls.
+- At 2,048 tokens with one sequence the call is launch-bound, and a coded cache is level
+  or slower on both versions (0.88-0.95x on Triton 3.9.0).
+- **Against FlashAttention** reading the same values in FP16, the 4-bit kernel with eight
+  sequences is 1.14-1.47x on the GQA shapes on Triton 3.9.0 and 1.02-1.32x on Triton 3.0.0.
+  That comparison used PyTorch 2.4.1 on both.
+
+Two passes agree within 0.4% at 32,768 tokens and above on Triton 3.9.0, and within 2% on
+Triton 3.0.0. The split rule was re-swept for coded caches on Triton 3.0.0 and was not
+changed; it is within 9% of the best count from 8,192 tokens up.
 
 ### Why it is not 4x faster
 
 ![Decode attention by cache format](figures/decode_attention_formats.png)
 
 A 4-bit cache has a quarter of the bytes, so its bandwidth bound is close to 4x the FP16
-one. With eight sequences and 32,768 or more tokens the kernel reaches 31-35% of
-plain-copy bandwidth on those bytes, where FP16 reaches 91-104%. A coded cache is bound by instructions per element, not by bandwidth.
+one. With eight sequences and 32,768 or more tokens the kernel reaches 36-39% of
+plain-copy bandwidth on those bytes on Triton 3.9.0 (31-35% on Triton 3.0.0), where FP16
+reaches 91-104%. A coded cache is bound by instructions per element, not by bandwidth. The
+figure is from Triton 3.0.0.
 
-The time goes to V, not to K. At llama3-8b, eight sequences, 32,768 tokens:
+The time goes to V, not to K. At llama3-8b, eight sequences, 32,768 tokens, on Triton 3.0.0:
 
 | K | V | Time | % of plain-copy bandwidth |
 |---|---|---|---|
@@ -259,6 +284,10 @@ it reads the V tile down its columns, and a tile is stored by rows. FP16 has a t
 64 single-byte loads per thread per tile. Removing the weight-rounding arithmetic changed the
 time by 1%, and removing the second digit product did not change it, so the gather is the
 cost.
+
+That analysis is of the code Triton 3.0.0 generates. Triton 3.9.0 was not taken apart the
+same way, but the asymmetry is still there: 0.57 ms with K in 8 bits and V in FP16, 0.81 ms
+the other way round.
 
 Storing V with tokens last inside each block makes those columns contiguous. Two prototypes
 of that were slower in Triton 3.0 (the better one took 0.77 ms against 0.61 ms for 8-bit),
@@ -278,7 +307,9 @@ measure the kernel and not the quantizer. They cover every pairing of FP16, 8-bi
 for K and V, tokens with their own offsets and ranges from 1e-3 to 3, head dims of 16 and
 32, BF16 queries, and a sequence whose every block id is invalid.
 
-All 73 tests pass on A100; 66 of them also run without a GPU.
+All 73 tests pass on A100, on Triton 3.0.0 with PyTorch 2.4.1 and on Triton 3.9.0 with
+PyTorch 2.4.1 and 2.16.0. 66 of them also run without a GPU. A 74th checks that the Hub
+copy of the kernel matches the source.
 
 ```bash
 pytest tests/test_decode_attention.py -v                      # GPU
@@ -315,7 +346,8 @@ The FlashAttention column needs `pip install flash-attn`; without it the column 
   what `quantize_kv` gives on an FP16 cache. See [rope.md](rope.md#writing-a-quantized-cache).
 - **Tuning noise with one sequence.** In one run the autotuner picked a config that took
   0.56 ms on a 4-bit point the benchmark measured at 0.39 ms.
-- **Tuned on A100 only.** The split rule and the config list come from one card.
+- **Tuned on A100 and Triton 3.0.0 only.** The split rule and the config list come from
+  one card and one compiler version.
 - **AMD MI300X and H100**: the kernels compile for both, but have not run on either.
 - **vLLM**: no comparison yet with its paged-attention kernel.
 - **Multiple GPUs**: not tested with tensors on a GPU other than the current device.

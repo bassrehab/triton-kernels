@@ -23,8 +23,11 @@ FlashAttention's CUDA kernel on GQA shapes, while reading a paged cache that Fla
 cannot read directly.
 
 The cache can also be stored as **8-bit or 4-bit codes**: 1.9x or 3.8x less memory. With 8
-sequences and 32k or more tokens a 4-bit cache is 1.12-1.32x faster than FP16; with one
-sequence it is about level.
+sequences and 32k or more tokens a 4-bit cache is 1.33-1.47x faster than FP16; with one
+sequence it is about level on GQA shapes.
+
+Numbers for the 4-bit cache are from Triton 3.9.0 with PyTorch 2.16.0. The FP16 numbers are
+from Triton 3.0.0 with PyTorch 2.4.1; at long context they are the same on Triton 3.9.0.
 
 ## Usage
 
@@ -85,7 +88,7 @@ as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
 ## What to expect from a coded cache
 
 A coded cache saves memory more than time. It is bound by instructions per element, not by
-bandwidth: the 4-bit path reaches about a third of plain-copy bandwidth on its bytes. The
+bandwidth: the 4-bit path reaches 36-39% of plain-copy bandwidth on its bytes. The
 tests show the kernel computes attention over the dequantized values; what 4 bits per
 element does to a model's output is not evaluated here.
 
@@ -99,6 +102,6 @@ element does to a model's output is not evaluated here.
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100 (73/73), including BF16,
-a 100,000-token context and a cache past 2^31 elements. Source, roofline analysis, and
+**Version 1.** Load with `version=1`. Correctness validated on A100 (73/73) on Triton 3.0.0
+and on Triton 3.9.0, including BF16, a 100,000-token context and a cache past 2^31 elements. Source, roofline analysis, and
 writeup: <https://github.com/bassrehab/triton-kernels>.

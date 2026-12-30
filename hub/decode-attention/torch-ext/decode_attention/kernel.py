@@ -28,8 +28,9 @@ Performance characteristics:
 - A 4-bit cache is L * D bytes plus 8 bytes of scale and offset per token, so the
   bandwidth ceiling is close to 4x higher. The kernel does not reach it: on A100 a coded
   cache is bound by instructions per element, not by bandwidth. With 8 sequences and 32k
-  or more tokens a 4-bit cache is 1.12-1.32x faster than FP16; with one sequence it is
-  about level. See docs/decode_attention.md for where the instructions go.
+  or more tokens a 4-bit cache is 1.33-1.47x faster than FP16 on Triton 3.9.0 (1.12-1.32x
+  on Triton 3.0.0); with one sequence it is about level on GQA shapes. See
+  docs/decode_attention.md for where the instructions go.
 
 Reference: https://crfm.stanford.edu/2023/10/12/flashdecoding.html
 """
