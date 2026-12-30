@@ -65,6 +65,9 @@ from triton_kernels.rope import (
     rope_cos_sin,
 )
 
+# Decode attention over a paged KV cache
+from triton_kernels.decode_attention import decode_attention
+
 __all__ = [
     # RMSNorm
     "rmsnorm",
@@ -104,4 +107,6 @@ __all__ = [
     "rope",
     "rope_kv_append",
     "rope_cos_sin",
+    # Decode attention
+    "decode_attention",
 ]
