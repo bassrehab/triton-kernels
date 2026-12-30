@@ -415,6 +415,120 @@ def plot_roofline(
     plt.close()
 
 
+def plot_bandwidth_panels(
+    points: dict,
+    series: dict,
+    peak_bw: float,
+    copy_bw: float,
+    title: str,
+    x_label: str,
+    save_path: Optional[str] = None,
+    roofline_series: Optional[list] = None,
+    roofline_min_x: float = 0,
+    note: str = "",
+) -> None:
+    """
+    Two panels for a memory-bound kernel: the roofline zoomed to where its points are, and
+    achieved bandwidth against a size sweep.
+
+    `plot_roofline` spans four decades and labels every point, which suits GEMMs that
+    march along the x axis. A memory-bound kernel sits at one or two fixed intensities, so
+    there its points pile up; this zooms in and moves the size dependence to its own panel.
+
+    Args:
+        points: {series name: [(x, BenchmarkResult), ...]}, x being tokens, context length, etc.
+        series: {series name: (colour, marker)}.
+        peak_bw: Theoretical peak bandwidth of the GPU, GB/s.
+        copy_bw: Measured bandwidth of a plain copy, GB/s: the practical ceiling.
+        title: Figure title.
+        x_label: Label of the size axis.
+        save_path: PNG path; shows the figure when None.
+        roofline_series: Series drawn on the roofline panel (default: all). Labels alternate
+            sides, so more than two series at one intensity will collide.
+        roofline_min_x: Leave points with x below this off the roofline panel.
+        note: Small text for the roofline panel, e.g. to say what was left off.
+    """
+    import matplotlib
+    if save_path:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
+
+    ink, muted, grid = "#191919", "#666666", "#e6e6e6"
+    names = list(points)
+    roofline_series = names if roofline_series is None else roofline_series
+    fig, (ax_r, ax_b) = plt.subplots(1, 2, figsize=(12, 5), dpi=200)
+
+    shown = {n: [(x, r) for x, r in points[n] if x >= roofline_min_x] for n in roofline_series}
+    ais = [r.arithmetic_intensity for pts in shown.values() for _, r in pts]
+    ai = [min(ais) / 2.2, max(ais) * 2.7]
+    ax_r.loglog(ai, [peak_bw * a for a in ai], color=ink, lw=2, label="roofline (peak bandwidth)")
+    ax_r.loglog(ai, [copy_bw * a for a in ai], color=muted, lw=1.5, ls="--", label="plain copy, measured")
+    lowest = peak_bw * ai[0]
+    for i, name in enumerate(roofline_series):
+        color, marker = series[name]
+        xs = [r.arithmetic_intensity for _, r in shown[name]]
+        ys = [r.achieved_tflops * 1000 for _, r in shown[name]]
+        lowest = min([lowest] + ys)
+        ax_r.scatter(xs, ys, color=color, marker=marker, s=60, edgecolors="white", linewidths=1.5,
+                     zorder=3, label=name)
+        side = 1 if i % 2 == 0 else -1
+        for (size, _), x, y in zip(shown[name], xs, ys):
+            ax_r.annotate(f"{size}", (x, y), xytext=(10 * side, 0), textcoords="offset points",
+                          ha="left" if side > 0 else "right", va="center", fontsize=8, color=muted,
+                          bbox=dict(facecolor="white", edgecolor="none", pad=1))
+    y_lim = (lowest * 0.6, peak_bw * ai[1] * 1.3)
+    ax_r.set_xlim(*ai)
+    ax_r.set_ylim(*y_lim)
+    # Plain numbers on a few ticks; the default labels on a range this narrow read "3 x 10^-1".
+    nice = [m * 10.0 ** e for e in range(-2, 7) for m in (1, 2, 5)]
+    for axis, (lo, hi) in ((ax_r.xaxis, ai), (ax_r.yaxis, y_lim)):
+        axis.set_major_locator(FixedLocator([v for v in nice if lo <= v <= hi]))
+        axis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        axis.set_minor_formatter(NullFormatter())
+    ax_r.set_xlabel("Arithmetic intensity (FLOPs/byte)", color=ink)
+    ax_r.set_ylabel("Performance (GFLOPS)", color=ink)
+    ax_r.set_title("Roofline, zoomed (points labelled by size)", color=ink, fontsize=11)
+    if note:
+        ax_r.text(0.03, 0.03, note, transform=ax_r.transAxes, fontsize=8, color=muted)
+    ax_r.legend(loc="upper left", fontsize=8, frameon=False)
+
+    sizes = [x for x, _ in points[names[0]]]
+    for name in names:
+        color, marker = series[name]
+        ax_b.plot([x for x, _ in points[name]], [r.achieved_bandwidth_gb_s for _, r in points[name]],
+                  color=color, marker=marker, lw=2, ms=7, mec="white", mew=1.5, label=name)
+    ax_b.axhline(peak_bw, color=ink, lw=1.5)
+    ax_b.axhline(copy_bw, color=muted, lw=1.5, ls="--")
+    ax_b.text(sizes[0], peak_bw, f"theoretical peak, {peak_bw:.0f} GB/s", va="bottom", fontsize=8, color=muted)
+    ax_b.text(sizes[0], copy_bw, f"plain copy, measured, {copy_bw:.0f} GB/s", va="top", fontsize=8, color=muted)
+    ax_b.set_xscale("log", base=2)
+    ax_b.set_xticks(sizes)
+    ax_b.set_xticklabels([str(x) for x in sizes])
+    ax_b.set_ylim(0, peak_bw * 1.12)
+    ax_b.set_xlabel(x_label, color=ink)
+    ax_b.set_ylabel("Achieved bandwidth (GB/s)", color=ink)
+    ax_b.set_title(f"Achieved bandwidth vs {x_label[0].lower() + x_label[1:]}", color=ink, fontsize=11)
+    ax_b.legend(loc="best", fontsize=8, frameon=False)
+
+    for ax in (ax_r, ax_b):
+        ax.grid(True, which="major", color=grid, lw=0.8)
+        ax.set_axisbelow(True)
+        ax.tick_params(colors=muted, labelsize=8)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(grid)
+    fig.suptitle(title, color=ink, fontsize=12, fontweight="bold")
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, bbox_inches="tight", facecolor="white")
+        print(f"Saved roofline plot to: {save_path}")
+    else:
+        plt.show()
+    plt.close(fig)
+
+
 def format_results_table(
     results: list[BenchmarkResult],
     baseline_name: Optional[str] = None,
