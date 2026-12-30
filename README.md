@@ -33,6 +33,7 @@ Custom kernels help by:
 | [`fused_moe_forward`](triton_kernels/moe/fused_moe.py) | Fused MoE dispatch (router + experts) | **up to 9.1x** |
 | [`w4a16_gemm`](triton_kernels/w4a16.py) | W4A16 4-bit weight-only GEMM (GPTQ/AWQ) | **1.2-1.3x vs FP16 (decode)**, 4x less weight memory |
 | [`rope_kv_append`](triton_kernels/rope.py) | Fused RoPE + KV-cache append | **4.5-8.0x** (1.1-1.3x vs unfused Triton) |
+| [`decode_attention`](triton_kernels/decode_attention.py) | Decode attention over a paged KV cache (GQA) | **1.1-3.8x**, 0.86-1.47x vs FlashAttention |
 
 ## On the Hugging Face Kernel Hub
 

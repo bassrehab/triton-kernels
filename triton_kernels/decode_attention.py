@@ -39,24 +39,40 @@ _BLOCK_G = 16
 # The CPU interpreter does not enforce that, so only a real compile catches it.
 _NEG = tl.constexpr(-1.0e30)
 
-# Split heuristic, to be tuned on hardware: aim for about this many programs in total, and
-# never make a chunk shorter than _MIN_CHUNK tokens.
-_TARGET_PROGRAMS = 256
+# subhadipmitra@, 2026-12-30: split rule, fitted to a sweep on A100 (1-8 sequences, 8 and 32
+# KV heads, 2k-131k tokens). More splits fill the GPU, but each split costs a fixed start-up
+# and a partial to merge, so the best count grows with the context and shrinks with the
+# number of rows already running. Past 16 splits nothing improved.
+_TARGET_PROGRAMS = 1024
+_MAX_SPLITS = 16
 _MIN_CHUNK = 256
 
 
+def default_num_splits(rows: int, max_len: int) -> int:
+    """Splits per row: enough programs to fill the GPU, without chunks shorter than _MIN_CHUNK."""
+    return max(min(_MAX_SPLITS, triton.cdiv(_TARGET_PROGRAMS, rows), triton.cdiv(max_len, _MIN_CHUNK)), 1)
+
+
+# subhadipmitra@, 2026-12-30: three or more pipeline stages only. The K and V addresses come
+# from the block table, and with two stages Triton 3.0 cannot pipeline those loads: it
+# prints "operation scheduled before its operands" and compiles the loop unpipelined, which
+# measured 15-40% slower on A100. Eight warps never won, so they are not listed.
 @triton.autotune(
     configs=[
-        triton.Config({'BLOCK_T': 32}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK_T': 64}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK_T': 32}, num_warps=4, num_stages=3),
+        triton.Config({'BLOCK_T': 32}, num_warps=4, num_stages=4),
         triton.Config({'BLOCK_T': 64}, num_warps=4, num_stages=3),
-        triton.Config({'BLOCK_T': 64}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK_T': 128}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK_T': 128}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK_T': 64}, num_warps=4, num_stages=4),
+        triton.Config({'BLOCK_T': 64}, num_warps=4, num_stages=5),
+        triton.Config({'BLOCK_T': 128}, num_warps=4, num_stages=3),
+        triton.Config({'BLOCK_T': 128}, num_warps=4, num_stages=4),
     ],
     # subhadipmitra@, 2026-12-30: keyed on a power-of-two bucket of the context length,
-    # not the exact length, which grows by one on every decode step.
-    key=['L_BUCKET', 'G', 'D', 'BLOCK_SIZE'],
+    # not the exact length, which grows by one on every decode step. The split count and
+    # the number of rows are in the key because the best tile size depends on how long each
+    # program's chunk is and how many programs run at once: tuned once per context length
+    # only, a config chosen for one batch size ran up to 16% slow at another.
+    key=['L_BUCKET', 'NUM_SPLITS', 'ROWS_BUCKET', 'D', 'BLOCK_SIZE'],
 )
 @triton.jit
 def _decode_split_kernel(
@@ -73,7 +89,7 @@ def _decode_split_kernel(
     stride_ks, stride_kh,       # Cache strides per slot (block * BLOCK_SIZE + offset) and per head
     stride_vs, stride_vh,
     stride_btb,
-    L_BUCKET,                   # autotune key only, unused in the body
+    L_BUCKET, ROWS_BUCKET,      # autotune key only, unused in the body
     BLOCK_SIZE: tl.constexpr,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,      # next_power_of_2(D)
@@ -271,9 +287,7 @@ def decode_attention(
     group = num_hq // num_hk
     num_gt = triton.cdiv(group, _BLOCK_G)
     rows = B * num_hk * num_gt
-    if num_splits is None:
-        num_splits = min(triton.cdiv(_TARGET_PROGRAMS, rows), triton.cdiv(max_len, _MIN_CHUNK))
-    num_splits = max(int(num_splits), 1)
+    num_splits = default_num_splits(rows, max_len) if num_splits is None else max(int(num_splits), 1)
     chunk = triton.cdiv(max_len, num_splits)
 
     block_d = triton.next_power_of_2(D)
@@ -292,7 +306,7 @@ def decode_attention(
         k_cache.stride(1), k_cache.stride(2),
         v_cache.stride(1), v_cache.stride(2),
         block_table.stride(0),
-        triton.next_power_of_2(max_len),
+        triton.next_power_of_2(max_len), triton.next_power_of_2(rows),
         BLOCK_SIZE=block_size, D=D, BLOCK_D=block_d, BLOCK_G=_BLOCK_G,
     )
     _decode_reduce_kernel[(rows,)](
