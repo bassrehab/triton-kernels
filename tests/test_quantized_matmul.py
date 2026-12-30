@@ -240,11 +240,23 @@ class TestInt8Linear:
         assert actual_bytes < fp16_bytes
 
 
+def _relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    """||actual - expected|| / ||expected||, in FP32."""
+    # subhadipmitra@, 2026-12-30: a ratio of norms, not the mean of elementwise ratios these
+    # tests used before. Each output is a sum of about a thousand products and some land
+    # next to zero; dividing by those made the mean swing from 0.05 to 0.48 between seeds,
+    # with the five worst of 131,072 elements supplying up to 89% of it. The tests were
+    # unseeded, so they failed at random: 15 of 60 seeds in a CPU emulation, and 1 of 12
+    # runs on A100. The ratio of norms moved by 1% over the same 60 seeds.
+    return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+
+
 class TestNumericalAccuracy:
     """Test numerical accuracy of INT8 GEMM."""
 
     def test_normal_weights(self):
         """Test with normally distributed weights (typical case)."""
+        torch.manual_seed(0)
         M, N, K = 128, 1024, 1024
         x = torch.randn(M, K, device="cuda", dtype=torch.float16)
         weight = torch.randn(N, K, device="cuda", dtype=torch.float16)
@@ -255,13 +267,14 @@ class TestNumericalAccuracy:
         # Reference with FP16
         y_fp16 = torch.nn.functional.linear(x, weight)
 
-        # Compute relative error
-        # INT8 quantization typically introduces ~5-8% relative error
-        rel_error = ((y_int8 - y_fp16).abs() / (y_fp16.abs() + 1e-6)).mean()
-        assert rel_error < 0.08, f"Relative error too high: {rel_error:.3f}"
+        # Per-channel INT8 on normal weights: the step is about 0.028 sigma, so the output
+        # carries about 0.8% noise. The bound leaves room for 2.5x that.
+        rel_error = _relative_error(y_int8, y_fp16)
+        assert rel_error < 0.02, f"Relative error too high: {rel_error:.4f}"
 
     def test_mixed_magnitude_weights(self):
         """Test with weights of varying magnitudes."""
+        torch.manual_seed(0)
         M, N, K = 64, 512, 512
         x = torch.randn(M, K, device="cuda", dtype=torch.float16)
 
@@ -277,10 +290,14 @@ class TestNumericalAccuracy:
 
         y_fp16 = torch.nn.functional.linear(x, weight)
 
-        # Per-channel quantization should handle varying magnitudes well
-        # INT8 quantization with mixed magnitudes can introduce ~5-12% relative error
-        rel_error = ((y_int8 - y_fp16).abs() / (y_fp16.abs() + 1e-6)).mean()
-        assert rel_error < 0.15, f"Relative error too high: {rel_error:.3f}"
+        # subhadipmitra@, 2026-12-30: judged per output channel, and by the worst one. The
+        # rows span four decades, so an error over the whole matrix is decided by the
+        # largest rows: a small row quantized with twice its scale left that number at
+        # 0.0077 and took its own channel to 1.0. Over 60 seeds the worst channel was
+        # 0.011-0.015.
+        diff, ref = (y_int8.float() - y_fp16.float()).norm(dim=0), y_fp16.float().norm(dim=0)
+        rel_error = (diff / ref).max().item()
+        assert rel_error < 0.03, f"Relative error too high in the worst channel: {rel_error:.4f}"
 
 
 if __name__ == "__main__":
