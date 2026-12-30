@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from reference.decode_attention_reference import (
+    band_elements,
     decode_attention_reference,
     dequantize_kv_reference,
     quantize_kv_reference,
@@ -402,6 +403,103 @@ class TestRopeKVAppendCoded:
         for fp, cache, qp in ((k_fp, k_cache, k_qp), (v_fp, v_cache, v_qp)):
             codes, qparams = quantize_kv(fp, bits)
             assert torch.equal(cache, codes) and torch.equal(qp, qparams)
+
+    @staticmethod
+    def _model_like_keys(k, band, interleaved):
+        """Keys with a fixed part in every element, and a much larger one in the band."""
+        # subhadipmitra@, 2026-12-30: a different offset per element, so a row written with
+        # the wrong element in the band differs in almost every byte. The band's offsets
+        # are ten times larger than the rest, as in a model: a 4-bit range that wrongly
+        # takes in a band element then gets a different step. Rotation keeps each pair's
+        # magnitude, so the band stays large after it.
+        D = k.shape[-1]
+        fixed = torch.linspace(-20, 20, D, device=k.device)
+        fixed[band_elements(D, band, interleaved)] += torch.linspace(150, 250, band, device=k.device)
+        return (k.float() + fixed).to(k.dtype)
+
+    def _banded_cache(self, slots, HK, D, band=32):
+        """An empty banded K cache and its qparams, both sentinel-filled."""
+        cache = torch.full((*slots, HK, band + (D - band) // 2), 77, device=DEVICE, dtype=torch.int8)
+        return cache, torch.full((*slots, HK, 4), 7.0, device=DEVICE, dtype=torch.float16)
+
+    @pytest.mark.parametrize("interleaved", [False, True])
+    @pytest.mark.parametrize("v_bits", [0, 4])
+    @pytest.mark.parametrize("T,HQ,HK,D,band", [
+        (12, 8, 4, 128, 32),            # the common shape: 32 band bytes + 48 bytes of 4-bit codes
+        (12, 8, 4, 128, 64),            # a wide band: 64 + 32 bytes
+        (5, 12, 5, 64, 32),             # the band is half of the row; heads do not fill a tile
+        (7, 8, 4, 80, 32),              # head dim not a power of two
+        (3, 32, 8, 96, 32),
+        (4, 8, 3, 160, 64),
+    ])
+    def test_banded_k_same_bytes_as_fp16_append_then_quantize(self, interleaved, v_bits, T, HQ, HK, D, band):
+        from triton_kernels.decode_attention import quantize_kv
+        from triton_kernels.rope import rope_kv_append
+
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, D)
+        k = self._model_like_keys(k, band, interleaved)
+        slots = torch.randperm(T, device=DEVICE) + 2
+        k_fp, _ = self._cache(0, (T + 4,), HK, D)
+        v_fp, _ = self._cache(0, (T + 4,), HK, D)
+        q_fp = rope_kv_append(q, k, v, cos, sin, k_fp, v_fp, slots, interleaved)
+        k_cache, k_qp = self._banded_cache((T + 4,), HK, D, band)
+        v_cache, v_qp = self._cache(v_bits, (T + 4,), HK, D)
+        q_out = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, interleaved,
+                               k_qparams=k_qp, v_qparams=v_qp)
+        assert torch.equal(q_out, q_fp)
+        written = slice(2, 2 + T)
+        codes, qparams = quantize_kv(k_fp[written], 4, band=band, interleaved=interleaved)
+        assert torch.equal(k_cache[written], codes) and torch.equal(k_qp[written], qparams)
+        # Slots that were not asked for keep their sentinel, in the codes and the qparams.
+        for t in (k_cache, k_qp):
+            assert (t[:2] == t[0, 0, 0]).all() and (t[2 + T:] == t[0, 0, 0]).all()
+        if v_bits:
+            v_codes, v_qparams = quantize_kv(v_fp[written], v_bits)
+            assert torch.equal(v_cache[written], v_codes) and torch.equal(v_qp[written], v_qparams)
+
+    @pytest.mark.parametrize("band", [32, 64])
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_banded_k_is_read_back_by_decode_attention(self, interleaved, band):
+        """Append banded K and 4-bit V, then attend over them: the two kernels must agree on the layout."""
+        from reference.decode_attention_reference import decode_attention_reference
+        from triton_kernels.decode_attention import decode_attention
+        from triton_kernels.rope import rope_kv_append
+
+        T, HQ, HK, D, block = 24, 8, 2, 128, 8
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, D)
+        k = self._model_like_keys(k, band, interleaved)
+        k_cache, k_qp = self._banded_cache((4, block), HK, D, band)
+        v_cache, v_qp = self._cache(4, (4, block), HK, D)
+        table = torch.tensor([[2, 0, 3]], device=DEVICE)
+        slots = table[0, torch.arange(T, device=DEVICE) // block] * block + torch.arange(T, device=DEVICE) % block
+        q_rot = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, interleaved,
+                               k_qparams=k_qp, v_qparams=v_qp)
+        lens = torch.tensor([T], device=DEVICE)
+        out = decode_attention(q_rot[-1:], k_cache, v_cache, table, lens, k_qparams=k_qp, v_qparams=v_qp,
+                               interleaved=interleaved)
+        k_values = dequantize_kv_reference(k_cache, k_qp, 4, band=band, interleaved=interleaved)
+        v_values = dequantize_kv_reference(v_cache, v_qp, 4)
+        _assert_close(out, decode_attention_reference(q_rot[-1:], k_values, v_values, table, lens))
+        # The stored keys are the rotated ones, to 4-bit accuracy.
+        k_rot = rope_reference(k, cos, sin, interleaved).float()
+        stored = k_values.view(-1, HK, D)[slots]
+        assert (stored - k_rot).norm() / k_rot.norm() < 0.1
+
+    def test_banded_k_rejects_what_it_cannot_store(self):
+        from triton_kernels.rope import rope_kv_append
+
+        T, H, D = 3, 4, 64
+        q, k, v, cos, sin = _inputs(T, H, H, D, 32)                       # rotary dim is half the head
+        k_cache, k_qp = self._banded_cache((T,), H, D)
+        v_cache, _ = self._cache(0, (T,), H, D)
+        slots = torch.arange(T, device=DEVICE)
+        with pytest.raises(ValueError, match="whole head dim"):
+            rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, k_qparams=k_qp)
+        q, k, v, cos, sin = _inputs(T, H, H, D, D)
+        with pytest.raises(ValueError, match="k_qparams must be"):
+            rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, k_qparams=k_qp[..., :2].contiguous())
+        with pytest.raises(ValueError, match="v_cache must be"):
+            rope_kv_append(q, k, v, cos, sin, v_cache, k_cache, slots, v_qparams=k_qp)
 
     @pytest.mark.parametrize("bits", [8, 4])
     def test_rows_that_stress_the_range_and_the_clamp(self, bits):

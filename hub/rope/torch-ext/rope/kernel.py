@@ -142,6 +142,16 @@ def _codes(x, step, zero, BITS: tl.constexpr):
 
 
 @triton.jit
+def _codes_banded(x, step, zero, step_w, zero_w, wide):
+    """Nearest code of each element of a banded row: 8-bit where `wide`, 4-bit elsewhere."""
+    s = tl.broadcast_to(tl.where(wide, step_w[:, None], step[:, None]), x.shape)
+    z = tl.broadcast_to(tl.where(wide, zero_w[:, None], zero[:, None]), x.shape)
+    c = tl.floor(tl.math.div_rn(x - z, tl.maximum(s, 1e-30)) + 0.5)       # div_rn: see _codes
+    c = tl.where(wide, tl.minimum(tl.maximum(c, -128.0), 127.0), tl.minimum(tl.maximum(c, 0.0), 15.0))
+    return c.to(tl.int32)
+
+
+@triton.jit
 def _store_codes(Dst, codes, row_mask, count, BLOCK_H: tl.constexpr, WIDTH: tl.constexpr, BITS: tl.constexpr):
     """Store `count` codes per row at Dst: one per byte, or two per byte at 4 bits."""
     if BITS == 8:
@@ -169,6 +179,7 @@ def _rotate_quantize_heads(
     TAIL: tl.constexpr,
     INTERLEAVED: tl.constexpr,
     BITS: tl.constexpr,
+    BAND: tl.constexpr,           # 0, or the number of elements a banded row keeps at 8 bits
 ):
     """Rotate one tile of heads for a single token and store it as codes."""
     src_h = Src + offs_h[:, None] * src_stride_h
@@ -192,6 +203,41 @@ def _rotate_quantize_heads(
     # path bit-identical to "append in FP16, then quantize the cache".
     y1 = (x1 * cos[None, :] - x2 * sin[None, :]).to(Src.dtype.element_ty).to(tl.float32)
     y2 = (x2 * cos[None, :] + x1 * sin[None, :]).to(Src.dtype.element_ty).to(tl.float32)
+
+    if BAND > 0:
+        # subhadipmitra@, 2026-12-30: a banded row. The last BAND / 2 rotary pairs turn the
+        # slowest, and that is where a model keeps the largest part of a key that is the same
+        # for every token. Under one range per row, that part sets the step and the 4-bit
+        # codes of every other element carry almost nothing. So those pairs get 8 bits and
+        # a range of their own, and the other elements a 4-bit range that no longer sees
+        # them. The layout is the one `quantize_kv(..., band=True)` writes: the band's
+        # codes in ascending element order, then the 4-bit elements in ascending order.
+        first = R // 2 - BAND // 2
+        wide = offs_p[None, :] >= first
+        w_mask = p_mask & wide
+        f_mask = p_mask & (offs_p[None, :] < first)
+        lo1, hi1 = _row_range(y1, f_mask)
+        lo2, hi2 = _row_range(y2, f_mask)
+        lw1, hw1 = _row_range(y1, w_mask)
+        lw2, hw2 = _row_range(y2, w_mask)
+        q_dst = QDst + offs_h * qdst_stride_h
+        step, zero = _store_qparams(q_dst, tl.minimum(lo1, lo2), tl.maximum(hi1, hi2), offs_h < NUM_HEADS, 4)
+        step_w, zero_w = _store_qparams(q_dst + 2, tl.minimum(lw1, lw2), tl.maximum(hw1, hw2),
+                                        offs_h < NUM_HEADS, 8)
+        c1 = _codes_banded(y1, step, zero, step_w, zero_w, wide)
+        c2 = _codes_banded(y2, step, zero, step_w, zero_w, wide)
+        if INTERLEAVED:
+            # Pair p is elements 2p and 2p + 1: two band bytes, or one 4-bit byte.
+            tl.store(dst_h + 2 * (offs_p[None, :] - first), c1.to(Dst.dtype.element_ty), mask=w_mask)
+            tl.store(dst_h + 2 * (offs_p[None, :] - first) + 1, c2.to(Dst.dtype.element_ty), mask=w_mask)
+            tl.store(dst_h + BAND + offs_p[None, :], (c1 | (c2 << 4)).to(Dst.dtype.element_ty), mask=f_mask)
+        else:
+            # Pair p is elements p and p + R / 2: the band is the end of each half.
+            tl.store(dst_h + offs_p[None, :] - first, c1.to(Dst.dtype.element_ty), mask=w_mask)
+            tl.store(dst_h + BAND // 2 + offs_p[None, :] - first, c2.to(Dst.dtype.element_ty), mask=w_mask)
+            _store_codes(dst_h + BAND, c1, h_mask, first, BLOCK_H, HALF, 4)
+            _store_codes(dst_h + BAND + first // 2, c2, h_mask, first, BLOCK_H, HALF, 4)
+        return
 
     lo1, hi1 = _row_range(y1, p_mask)
     lo2, hi2 = _row_range(y2, p_mask)
@@ -291,7 +337,7 @@ def _rope_kernel(
 # as long as the inputs do not share memory with the caches (rope_kv_append rejects that).
 # Anything that accumulates (atomic_add) would need reset_to_zero here, and that would
 # wipe the cache.
-@triton.autotune(configs=_ROPE_CONFIGS, key=_ROPE_KEY + ['K_BITS', 'V_BITS'])
+@triton.autotune(configs=_ROPE_CONFIGS, key=_ROPE_KEY + ['K_BITS', 'V_BITS', 'K_BAND'])
 @triton.jit
 def _rope_kv_append_kernel(
     Q, K, V,                      # Inputs: [T, NUM_HQ, D], [T, NUM_HK, D] x 2
@@ -319,6 +365,7 @@ def _rope_kv_append_kernel(
     INTERLEAVED: tl.constexpr,
     K_BITS: tl.constexpr,         # 0 for a floating-point cache, or 8 or 4 for codes
     V_BITS: tl.constexpr,
+    K_BAND: tl.constexpr,         # 0, or the number of K elements kept at 8 bits in a 4-bit row
     # subhadipmitra@, 2026-12-30: BLOCK_H stays last. It comes from the autotune config, and
     # Triton 3.0 builds the tuning key from the arguments the caller passed, by position:
     # an autotuned argument placed before a key argument shifts every key after it.
@@ -358,7 +405,7 @@ def _rope_kv_append_kernel(
                                            KCache + slot * stride_kcs, stride_kch,
                                            KQ + slot * stride_kqs, stride_kqh,
                                            offs_h, NUM_HK, cos, sin,
-                                           D, R, BLOCK_H, HALF, TAIL, INTERLEAVED, K_BITS)
+                                           D, R, BLOCK_H, HALF, TAIL, INTERLEAVED, K_BITS, K_BAND)
 
                 # V carries no position information in RoPE, so it is a plain copy.
                 offs_d = tl.arange(0, BLOCK_D)
@@ -470,8 +517,14 @@ def rope(
     return q_out, k_out
 
 
-def _cache_bits(cache: torch.Tensor, qparams: Optional[torch.Tensor], num_hk: int, D: int, name: str) -> int:
-    """Format of one cache: 0 for floating point, or the code width. Raises on a bad layout."""
+# subhadipmitra@, 2026-12-30: elements a banded K row may keep at 8 bits: the 16 or 32
+# slowest rotary pairs. The same values as in decode_attention.py, which reads the format.
+_BANDS = (32, 64)
+
+
+def _cache_bits(cache: torch.Tensor, qparams: Optional[torch.Tensor], num_hk: int, D: int,
+                name: str) -> Tuple[int, int]:
+    """Format of one cache: (0, 0) for floating point, else (code width, band). Raises on a bad layout."""
     if cache.dim() not in (3, 4) or cache.shape[-2] != num_hk:
         raise ValueError(f"{name}_cache must be (..., {num_hk}, head dim) with 3 or 4 dims, got {tuple(cache.shape)}")
     if cache.is_floating_point():
@@ -479,18 +532,25 @@ def _cache_bits(cache: torch.Tensor, qparams: Optional[torch.Tensor], num_hk: in
             raise ValueError(f"{name}_qparams was given, but {name}_cache is floating point")
         if cache.shape[-1] != D:
             raise ValueError(f"{name}_cache has head dim {cache.shape[-1]}, expected {D}")
-        return 0
+        return 0, 0
+    band = 0
     if cache.dtype == torch.int8 and cache.shape[-1] == D:
         bits = 8
     elif cache.dtype == torch.uint8 and 2 * cache.shape[-1] == D:
         bits = 4
+    # A banded row is band + (D - band) / 2 bytes, so its width gives the band.
+    elif (name == "k" and cache.dtype == torch.int8 and D % 4 == 0
+            and 2 * cache.shape[-1] - D in _BANDS and D >= 2 * (2 * cache.shape[-1] - D)):
+        bits, band = 4, 2 * cache.shape[-1] - D
     else:
-        raise ValueError(f"{name}_cache must be floating point, int8 codes of head dim {D}, or uint8 "
-                         f"4-bit codes of {D // 2} bytes; got {cache.dtype} with last dim {cache.shape[-1]}")
-    if qparams is None or not qparams.is_floating_point() or qparams.shape != cache.shape[:-1] + (2,):
+        raise ValueError(f"{name}_cache must be floating point, int8 codes of head dim {D}, uint8 4-bit codes "
+                         f"of {D // 2} bytes, or (K only) a banded int8 cache of band + (D - band) / 2 bytes "
+                         f"for a band of 32 or 64; got {cache.dtype} with last dim {cache.shape[-1]}")
+    width = 4 if band else 2
+    if qparams is None or not qparams.is_floating_point() or qparams.shape != cache.shape[:-1] + (width,):
         raise ValueError(f"{name}_qparams must be a floating-point tensor of shape "
-                         f"{tuple(cache.shape[:-1]) + (2,)}")
-    return bits
+                         f"{tuple(cache.shape[:-1]) + (width,)}")
+    return bits, band
 
 
 def rope_kv_append(
@@ -524,7 +584,11 @@ def rope_kv_append(
         Contiguous (num_slots, num_k_heads, D) or paged
         (num_blocks, block_size, num_k_heads, D) caches. Either may instead be a cache of
         codes, which is then written quantized: int8 with last dim D for 8 bits, or uint8
-        with last dim D // 2 for 4 bits. K and V need not use the same format.
+        with last dim D // 2 for 4 bits. K and V need not use the same format. K may also
+        be a banded 4-bit cache, int8 with last dim band + (D - band) // 2 for a band of
+        32 or 64: that many of the slowest-rotating elements keep 8 bits and a range of
+        their own. Prefer it to plain 4 bits for K; it needs the rotary dim to be the
+        whole head dim, and a head dim of at least twice the band.
     slot_mapping : torch.Tensor
         Integer tensor of shape (T,) with each token's destination slot. For a paged
         cache, slot = block_id * block_size + offset. Slots outside [0, num_slots) are
@@ -537,7 +601,8 @@ def rope_kv_append(
         dim of 2, which receives the step and zero of every written token,
         `value = step * code + zero`. Each token of each head gets its own range. The
         result is the format `decode_attention` reads, and the same bytes as appending in
-        FP16 and then calling `quantize_kv` on the cache.
+        FP16 and then calling `quantize_kv` on the cache. For a banded K cache the last
+        dim is 4: step and zero of the 4-bit elements, then of the band.
 
     Returns
     -------
@@ -549,8 +614,8 @@ def rope_kv_append(
         raise ValueError(f"v {tuple(v.shape)} must match k {tuple(k.shape)}")
     if slot_mapping.shape != (T,) or slot_mapping.is_floating_point():
         raise ValueError(f"slot_mapping must be an integer tensor of shape ({T},)")
-    k_bits = _cache_bits(k_cache, k_qparams, num_hk, D, "k")
-    v_bits = _cache_bits(v_cache, v_qparams, num_hk, D, "v")
+    k_bits, k_band = _cache_bits(k_cache, k_qparams, num_hk, D, "k")
+    v_bits, _ = _cache_bits(v_cache, v_qparams, num_hk, D, "v")
     if k_cache.shape[:-1] != v_cache.shape[:-1]:
         raise ValueError(f"caches must have the same slots and heads, got {tuple(k_cache.shape)} "
                          f"and {tuple(v_cache.shape)}")
@@ -559,6 +624,10 @@ def rope_kv_append(
     # first of the next would meet in one byte.
     if k_bits == 4 and not interleaved and R % 4 != 0:
         raise ValueError(f"a 4-bit half-split cache needs a rotary dim that is a multiple of 4, got {R}")
+    # subhadipmitra@, 2026-12-30: the band is defined by rotation speed. Elements past the
+    # rotary dim do not rotate at all, so a partly rotated head would need a different band.
+    if k_band and R != D:
+        raise ValueError(f"a banded K cache needs the rotary dim ({R}) to be the whole head dim ({D})")
     # A floating-point cache has no step and zero; the kernel never touches the stand-in.
     k_qp = q if k_qparams is None else k_qparams
     v_qp = q if v_qparams is None else v_qparams
@@ -570,7 +639,7 @@ def rope_kv_append(
         raise ValueError("k_cache, v_cache and their qparams must be contiguous in the last dim")
     k_flat = k_cache.view(-1, num_hk, k_cache.shape[-1])
     v_flat = v_cache.view(-1, num_hk, v_cache.shape[-1])
-    k_qp = k_qp.view(-1, num_hk, 2) if k_bits else k_qp
+    k_qp = k_qp.view(-1, num_hk, 4 if k_band else 2) if k_bits else k_qp
     v_qp = v_qp.view(-1, num_hk, 2) if v_bits else v_qp
 
     if any(t.device != q.device for t in [v, slot_mapping] + written):
@@ -607,7 +676,7 @@ def rope_kv_append(
         triton.next_power_of_2(T),
         D=D, R=R, BLOCK_D=triton.next_power_of_2(D),
         HALF=HALF, TAIL=TAIL, INTERLEAVED=interleaved,
-        K_BITS=k_bits, V_BITS=v_bits,
+        K_BITS=k_bits, V_BITS=v_bits, K_BAND=k_band,
     )
     return q_out
 

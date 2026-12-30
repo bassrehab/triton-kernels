@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from reference.decode_attention_reference import (
+    band_elements,
     decode_attention_reference,
     dequantize_kv_reference,
     quantize_kv_reference,
@@ -69,6 +70,23 @@ def _coded(cache, bits):
         return cache, None, cache
     codes, qparams = quantize_kv_reference(cache, bits)
     return codes, qparams, dequantize_kv_reference(codes, qparams, bits)
+
+
+def _banded(k, interleaved, band=32):
+    """A banded K cache, and the FP32 values it stands for."""
+    codes, qparams = quantize_kv_reference(k, 4, band=band, interleaved=interleaved)
+    return codes, qparams, dequantize_kv_reference(codes, qparams, 4, band=band, interleaved=interleaved)
+
+
+def _keys_with_a_fixed_part(k, interleaved, band=32):
+    """Keys shaped like a model's: a large part, the same for every token, in the slow elements."""
+    # subhadipmitra@, 2026-12-30: this is what makes plain 4-bit keys fail on a model, and
+    # it also makes the test sharp. Each band element gets a different large offset, so a
+    # kernel that pairs a query element with the wrong key element is far off.
+    D = k.shape[-1]
+    fixed = torch.zeros(D, device=k.device)
+    fixed[band_elements(D, band, interleaved)] = torch.linspace(-30, 30, band, device=k.device)
+    return (k.float() + fixed).to(k.dtype)
 
 
 def test_hub_copy_matches_source():
@@ -127,6 +145,38 @@ class TestDecodeAttentionReference:
         assert codes.tolist() == [[0xF0, 0x93]]
         assert qparams.tolist() == [[1.0, 0.0]]
         torch.testing.assert_close(dequantize_kv_reference(codes, qparams, 4), x)
+
+    @pytest.mark.parametrize("width", [32, 64])
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_band_is_the_last_rotary_pairs(self, width, interleaved):
+        D = 128
+        band = band_elements(D, width, interleaved)
+        pairs = {(e // 2 if interleaved else e % (D // 2)) for e in band}
+        assert len(band) == width and band == sorted(band)
+        assert pairs == set(range(D // 2 - width // 2, D // 2))
+
+    @pytest.mark.parametrize("width", [32, 64])
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_band_keeps_the_other_elements_fine(self, width, interleaved):
+        """A large value in the band must not coarsen the 4-bit elements, which is the point of it."""
+        torch.manual_seed(0)
+        # FP32, so the stored step and zero are exact and the half-step bound is too.
+        x = torch.randn(6, 128, dtype=torch.float32)
+        band = band_elements(128, width, interleaved)
+        rest = sorted(set(range(128)) - set(band))
+        x[:, band] += 500.0
+        codes, qparams = quantize_kv_reference(x, 4, band=width, interleaved=interleaved)
+        assert codes.shape[-1] == width + (128 - width) // 2
+        values = dequantize_kv_reference(codes, qparams, 4, band=width, interleaved=interleaved)
+        err = (values - x.float()).abs()
+        assert (err[:, rest] <= 0.5 * qparams[:, :1].float() + 1e-3).all()
+        assert (err[:, band] <= 0.5 * qparams[:, 2:3].float() + 1e-3).all()
+        # Without the band the step is set by the large elements and the others are lost.
+        plain = dequantize_kv_reference(*quantize_kv_reference(x, 4), 4)
+        assert (plain - x.float()).abs()[:, rest].max() > 10 * err[:, rest].max()
+        # Layout: the band's 8-bit codes first, in ascending element order.
+        wide_codes, _ = quantize_kv_reference(x[:, band], 8)
+        assert torch.equal(codes[:, :width], wide_codes)
 
     def test_a_constant_row_survives_quantization(self):
         x = torch.full((2, 8), -2.5)
@@ -208,6 +258,69 @@ class TestDecodeAttentionKernel:
                                k_qparams=k_qp, v_qparams=v_qp)
         _assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens))
 
+    @pytest.mark.parametrize("interleaved", [False, True])
+    @pytest.mark.parametrize("v_bits", [0, 4, 8])
+    @pytest.mark.parametrize("B,HQ,HK,D,band,seq_lens,block_size,num_splits", [
+        (2, 8, 2, 64, 32, [37, 5], 4, 3),       # the band is half of the row
+        (2, 12, 4, 80, 32, [29, 64], 4, 5),     # 24 bytes of 4-bit codes, padded to a 32-wide tile
+        (1, 8, 2, 128, 32, [300], 16, 8),       # the common shape: 32 + 48 bytes
+        (1, 8, 2, 128, 64, [300], 16, 8),       # a wide band: 64 + 32 bytes
+        (2, 32, 1, 96, 32, [40, 9], 8, 2),      # MQA: two query tiles
+        (2, 8, 4, 160, 64, [21, 50], 4, 2),     # a wide band in a head dim that is not a power of two
+    ])
+    def test_banded_k_matches_reference(self, interleaved, v_bits, B, HQ, HK, D, band, seq_lens, block_size,
+                                        num_splits):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(B, HQ, HK, D, seq_lens, block_size)
+        k = _keys_with_a_fixed_part(k, interleaved, band)
+        k_codes, k_qp, k_values = _banded(k, interleaved, band)
+        v_codes, v_qp, v_values = _coded(v, v_bits)
+        out = decode_attention(q, k_codes, v_codes, table, lens, num_splits=num_splits,
+                               k_qparams=k_qp, v_qparams=v_qp, interleaved=interleaved)
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens))
+
+    def test_banded_k_needs_the_right_pairing(self):
+        """The pairing flag decides which query elements meet the band; the wrong one must not pass."""
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(1, 8, 2, 128, [60], 16)
+        k = _keys_with_a_fixed_part(k, False)
+        k_codes, k_qp, k_values = _banded(k, False)
+        ref = decode_attention_reference(q, k_values, v, table, lens)
+        _assert_close(decode_attention(q, k_codes, v, table, lens, k_qparams=k_qp), ref)
+        wrong = decode_attention(q, k_codes, v, table, lens, k_qparams=k_qp, interleaved=True)
+        assert (wrong.float() - ref.float()).abs().max() > 0.1
+
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_banded_k_rounding_error_is_small(self, interleaved):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(2, 8, 2, 128, [200, 77], 16)
+        k_codes, k_qp, k_values = _banded(k, interleaved)
+        v_codes, v_qp, v_values = _coded(v, 4)
+        out = decode_attention(q.float(), k_codes, v_codes, table, lens, num_splits=3,
+                               k_qparams=k_qp, v_qparams=v_qp, interleaved=interleaved)
+        torch.testing.assert_close(out, decode_attention_reference(q.float(), k_values, v_values, table, lens),
+                                   rtol=0, atol=1e-3)
+
+    def test_banded_k_with_bad_blocks_and_empty_sequences(self):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(3, 8, 2, 64, [24, 0, 12])
+        k_codes, k_qp, k_values = _banded(_keys_with_a_fixed_part(k, False), False)
+        v_codes, v_qp, v_values = _coded(v, 4)
+        bad = table.clone()
+        bad[0, -1] = -1
+        bad[0, 0] = k.shape[0] + 5
+        bad[2] = -1
+        keep = table.clone()
+        keep[0, :4] = table[0, 1:5]
+        out = decode_attention(q, k_codes, v_codes, bad, lens, k_qparams=k_qp, v_qparams=v_qp)
+        assert not out[1].any() and not out[2].any()
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, keep,
+                                                      torch.tensor([16, 0, 0], device=DEVICE)))
+
     @pytest.mark.parametrize("bits", [8, 4])
     def test_coded_cache_with_offsets_and_small_steps(self, bits):
         """Rows far from zero, and rows with a tiny range, where the scale and offset terms dominate."""
@@ -270,6 +383,13 @@ class TestDecodeAttentionKernel:
             codes, qparams = quantize_kv(k, bits)
             ref_codes, ref_qparams = quantize_kv_reference(k, bits)
             assert torch.equal(codes, ref_codes) and torch.equal(qparams, ref_qparams)
+        wide = torch.cat([k, k.flip(-1)], dim=-1)                         # head dim 128, for a band of 64
+        for cache, band, interleaved in ((k, 32, False), (k, 32, True), (wide, 64, False), (wide, 64, True)):
+            codes, qparams = quantize_kv(cache, 4, band=band, interleaved=interleaved)
+            ref_codes, ref_qparams = quantize_kv_reference(cache, 4, band=band, interleaved=interleaved)
+            assert codes.dtype == torch.int8 and qparams.shape[-1] == 4
+            assert codes.shape[-1] == band + (cache.shape[-1] - band) // 2
+            assert torch.equal(codes, ref_codes) and torch.equal(qparams, ref_qparams)
 
     def test_quantized_attention_is_close_to_fp16(self):
         """Loose end-to-end check that the codes mean what the cache held."""
@@ -319,7 +439,7 @@ class TestDecodeAttentionKernel:
             _assert_close(decode_attention(q, k, v, table, lens, num_splits=3), ref)
 
     def test_rejects_bad_inputs(self):
-        from triton_kernels.decode_attention import decode_attention
+        from triton_kernels.decode_attention import decode_attention, quantize_kv
 
         q, k, v, table, lens = _case(1, 8, 2, 64, [8])
         with pytest.raises(ValueError, match="multiple of kv_heads"):
@@ -339,6 +459,17 @@ class TestDecodeAttentionKernel:
             decode_attention(q, codes[..., :-1], v, table, lens, k_qparams=qparams)
         with pytest.raises(ValueError, match="4-bit codes of 32 bytes"):
             decode_attention(q, codes.int(), v, table, lens, k_qparams=qparams)
+        banded, banded_qp = quantize_kv_reference(k, 4, band=32)
+        with pytest.raises(ValueError, match="k_qparams must be"):
+            decode_attention(q, banded, v, table, lens, k_qparams=qparams)          # 2 values per token, needs 4
+        with pytest.raises(ValueError, match="v_cache must be"):
+            decode_attention(q, k, banded, table, lens, v_qparams=banded_qp)        # the band is a K format
+        with pytest.raises(ValueError, match="part of a 4-bit format"):
+            quantize_kv(k, 8, band=32)
+        with pytest.raises(ValueError, match="at least twice as wide"):
+            quantize_kv(k, 4, band=64)                                              # head dim 64
+        with pytest.raises(ValueError, match="band must be 32 or 64"):
+            quantize_kv(k, 4, band=16)
 
     @requires_gpu
     @pytest.mark.parametrize("bits", [0, 8, 4])
@@ -350,6 +481,30 @@ class TestDecodeAttentionKernel:
         v_codes, v_qp, v_values = _coded(v, bits)
         _assert_close(decode_attention(q, k_codes, v_codes, table, lens, k_qparams=k_qp, v_qparams=v_qp),
                       decode_attention_reference(q, k_values, v_values, table, lens))
+
+    @requires_gpu
+    @pytest.mark.parametrize("band", [32, 64])
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_long_context_banded_k(self, band, interleaved):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(1, 32, 8, 128, [100_000], 16)
+        k_codes, k_qp, k_values = _banded(_keys_with_a_fixed_part(k, interleaved, band), interleaved, band)
+        v_codes, v_qp, v_values = _coded(v, 4)
+        out = decode_attention(q, k_codes, v_codes, table, lens, k_qparams=k_qp, v_qparams=v_qp,
+                               interleaved=interleaved)
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens))
+
+    @requires_gpu
+    def test_bf16_query_over_banded_k(self):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(2, 8, 2, 128, [30, 12], dtype=torch.bfloat16)
+        k_codes, k_qp, k_values = _banded(_keys_with_a_fixed_part(k, False), False)
+        v_codes, v_qp, v_values = _coded(v, 4)
+        out = decode_attention(q, k_codes, v_codes, table, lens, k_qparams=k_qp, v_qparams=v_qp)
+        assert out.dtype == torch.bfloat16
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens))
 
     @requires_gpu
     def test_cache_offsets_past_2_31_elements(self):

@@ -105,7 +105,7 @@ def rope_kv_append_coded_reference(
 
     A cache of int8 is written as 8-bit codes and a cache of uint8 as packed 4-bit codes,
     in the format of `quantize_kv_reference`; its qparams tensor receives the step and zero
-    of every written token. A floating-point cache is written as is and its qparams must be
+    of every written token. A K cache whose qparams have a last dim of 4 is written banded. A floating-point cache is written as is and its qparams must be
     None.
 
     Returns ``(q_rot, k_cache, v_cache, k_qparams, v_qparams)``, all copies.
@@ -124,8 +124,11 @@ def rope_kv_append_coded_reference(
             flat[slots] = rows.to(flat.dtype)
         else:
             qparams = qparams.clone()
-            codes, qp = quantize_kv_reference(rows, 8 if cache.dtype == torch.int8 else 4)
+            # A banded K cache: 4 qparams, and band + (D - band) / 2 bytes per row.
+            band = 2 * cache.shape[-1] - rows.shape[-1] if qparams.shape[-1] == 4 else 0
+            bits = 4 if band or cache.dtype == torch.uint8 else 8
+            codes, qp = quantize_kv_reference(rows, bits, band=band, interleaved=interleaved)
             flat[slots] = codes
-            qparams.view(-1, cache.shape[-2], 2)[slots] = qp.to(qparams.dtype)
+            qparams.view(-1, cache.shape[-2], qparams.shape[-1])[slots] = qp.to(qparams.dtype)
         out.append((cache, qparams))
     return q_rot, out[0][0], out[1][0], out[0][1], out[1][1]
