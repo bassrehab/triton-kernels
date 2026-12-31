@@ -30,6 +30,8 @@ from triton_kernels.decode_attention import decode_attention
 # (label, K bits, V bits, V tokens last)
 FORMATS = [("FP16", 0, 0, False), ("K8 V8 last", 8, 8, True), ("K8 V4", 8, 4, False),
            ("K8 V4 last", 8, 4, True), ("K4 V4", 4, 4, False), ("K4 V4 last", 4, 4, True)]
+NOTES = {"K8 V4 last": "recommended", "K4 V4": "same bits as FOSCAR INT4; unsafe for accuracy",
+         "K4 V4 last": "same bits as FOSCAR INT4; unsafe for accuracy"}
 
 
 def main() -> None:
@@ -57,7 +59,7 @@ def main() -> None:
 
     def add(case, name, fn, page: int, token_bytes: float) -> None:
         m = timer.measure(fn)
-        rows.append(dict(case, kernel=name, page_size=page, bytes_per_token_head=token_bytes, kernel_us=m.median_us, n_kernels=m.n_kernels, samples_us=m.samples_us,
+        rows.append(dict(case, kernel=name, note=NOTES.get(name.replace("ours ", ""), ""), page_size=page, bytes_per_token_head=token_bytes, kernel_us=m.median_us, n_kernels=m.n_kernels, samples_us=m.samples_us,
                          do_bench_us=1e3 * triton.testing.do_bench(fn)))
         print({k: v for k, v in rows[-1].items() if k != "samples_us"}, flush=True)
 

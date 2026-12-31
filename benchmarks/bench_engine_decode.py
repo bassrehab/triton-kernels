@@ -61,7 +61,8 @@ def run_vllm(args) -> dict:
     blocks = llm.llm_engine.vllm_config.cache_config.num_gpu_blocks
     total = args.context - 2 * BLOCK_SIZE              # room for the engine's own look-ahead
     # vLLM keeps one block back, so count what a sequence really uses and not the full context.
-    n = min(args.max_seqs, (blocks - 1) // (total // BLOCK_SIZE))
+    # Some cache formats raise the block size (TurboQuant to 32 tokens): --block-tokens.
+    n = min(args.max_seqs, (blocks - 1) // -(-total // args.block_tokens))
     if args.sequences:
         n = args.sequences
     P = total - args.steps
@@ -85,14 +86,16 @@ def run_vllm(args) -> dict:
     except Exception as e:
         preempt = repr(e)[:100]
     return dict(engine="vllm", version=vllm.__version__, flags=flags, num_gpu_blocks=blocks, sequences=n,
-                prompt_tokens=P, preemptions=preempt, **steady(events, n, args.warmup))
+                prompt_tokens=P, block_tokens=args.block_tokens, preemptions=preempt, **steady(events, n, args.warmup))
 
 
 def run_sglang(args) -> dict:
     import sglang
     flags = dict(model_path=args.model, dtype="float16", context_length=args.context, disable_radix_cache=True,
                  max_total_tokens=int(args.kv_gib * 2 ** 30) // args.kv_bytes_per_token, max_running_requests=256,
-                 chunked_prefill_size=args.context, stream_interval=1, skip_tokenizer_init=True, random_seed=0,
+                 # Prefill is not measured, and its CUDA graphs do not fit beside 56 GiB of cache on an
+                 # 80 GB GPU. The decode graphs stay on.
+                 disable_prefill_cuda_graph=True, chunked_prefill_size=4096, stream_interval=1, skip_tokenizer_init=True, random_seed=0,
                  mem_fraction_static=args.mem_fraction, **json.loads(args.engine_args))
     llm = sglang.Engine(**flags)
     info = llm.get_server_info()
@@ -132,6 +135,8 @@ def main() -> None:
     p.add_argument("--engine-args", default="{}", help="more engine arguments, as JSON")
     p.add_argument("--mem-fraction", type=float, default=0.93)
     p.add_argument("--sequences", type=int, default=0, help="0: as many as the cache holds at full context")
+    p.add_argument("--block-tokens", type=int, default=BLOCK_SIZE,
+                   help="tokens the engine really keeps per cache block; compare with the size it logs")
     p.add_argument("--max-seqs", type=int, default=256)
     p.add_argument("--steps", type=int, default=448)
     p.add_argument("--warmup", type=int, default=32)
