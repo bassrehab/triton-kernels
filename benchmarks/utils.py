@@ -23,6 +23,7 @@ GPU_SPECS = {
     "A100-SXM4-80GB": {"bandwidth_gb_s": 2039, "fp16_tflops": 312},
     "A100-PCIE-40GB": {"bandwidth_gb_s": 1555, "fp16_tflops": 312},
     "A100-PCIE-80GB": {"bandwidth_gb_s": 1935, "fp16_tflops": 312},
+    "NVIDIA H100 80GB HBM3": {"bandwidth_gb_s": 3350, "fp16_tflops": 989},   # how the SXM5 card names itself
     "H100-SXM5": {"bandwidth_gb_s": 3350, "fp16_tflops": 989},
     "H100-PCIE": {"bandwidth_gb_s": 2000, "fp16_tflops": 756},
     "V100-SXM2-32GB": {"bandwidth_gb_s": 900, "fp16_tflops": 125},

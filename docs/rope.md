@@ -334,7 +334,7 @@ may fuse either product of a rotation into the addition, and which one can chang
 autotune config: on A100 about 1 query value in 15,000 then differs in its last one or two
 bits. Codes, steps and zeros were identical under every config.
 
-All 126 tests pass on A100 with Triton 3.9.0 and PyTorch 2.16.0; 118 of them also run without
+All 126 tests pass on A100 and on H100 with Triton 3.9.0 and PyTorch 2.16.0; 118 of them also run without
 a GPU. On Triton 3.0.0 with PyTorch 2.4.1, 124 pass and 2 are skipped, because they read V
 tokens last through `decode_attention`, which needs Triton 3.3.
 
