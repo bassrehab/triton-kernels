@@ -33,6 +33,19 @@ cos, sin = rope_cos_sin(positions, rotary_dim=D, base=500000.0)
 q_rot = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=positions)
 ```
 
+`rope_cos_sin` builds the standard tables from a base. Some models scale their frequencies:
+Llama 3.1 and 3.2 divide the slow ones by a factor (`rope_type: llama3` in the Hugging Face
+config), and YaRN models do something similar. For those, build the tables from the
+model's own frequencies. Tables from the base alone do not raise an error: inside
+Llama-3.1-8B they cost 0.3% of perplexity over 1,024 tokens and broke the model at 32,768
+(see [decode_attention.md](decode_attention.md#in-a-model)).
+
+```python
+inv_freq = model.model.rotary_emb.inv_freq.double()              # Hugging Face Llama-style models
+angles = positions.double()[:, None] * inv_freq[None, :]
+cos, sin = angles.cos().float(), angles.sin().float()
+```
+
 ## Pairing conventions
 
 RoPE rotates pairs of dims, and there are two incompatible ways to choose the pairs:
