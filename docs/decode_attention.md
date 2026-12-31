@@ -297,6 +297,8 @@ This is three models and one metric.
    `q . k_t = step_t * (q . code_t) + zero_t * sum(q)`. Dequantizing costs one multiply-add
    per score, not one per element, and the matrix product runs on the raw codes. V works
    the same way: the codes meet `p_t * step_t`, and the zeros add one running sum per query row.
+   This is not new here: FOSCAR ([arXiv 2611.09722](https://arxiv.org/abs/2611.09722),
+   November 2026) published it as *affine folding*. See [Related work](#related-work).
 2. **Codes stay integers.** A100 tensor cores multiply signed 8-bit integers. The query, and
    later the attention weights, are rounded to 15 bits and split into two 7-bit digits, so
    each product is two integer products. An 8-bit K tile then goes from global memory to
@@ -418,6 +420,10 @@ this is the order the tensor cores want, and the bytes go from global memory to 
 memory to the tensor cores without the single-byte loads described
 [below](#why-it-is-not-4x-faster). Memory, step and zero, and accuracy do not change.
 `rope_kv_append(..., v_tokens_last=True)` writes this layout directly.
+
+Ordering V for the product that reads it is not new either. FOSCAR's Hopper kernel packs V
+according to the transposed V tile, for the same reason (its Appendix A.1). What this page adds
+is what the order is worth in plain Triton on an A100, and which Triton versions it works on.
 
 A100, Triton 3.9.0 with PyTorch 2.16.0, block size 16, scattered pages. "Gain" is the usual
 layout's time divided by the tokens-last time:
@@ -713,6 +719,20 @@ python benchmarks/bench_decode_in_model.py capacity --model $M --contexts 32768 
 
 `--backend reference` runs the same loop on the PyTorch references of both kernels, which
 needs no GPU and is how the harness itself was checked.
+
+## Related work
+
+- **FOSCAR** ([arXiv 2611.09722](https://arxiv.org/abs/2611.09722),
+  [code](https://github.com/FutureMLS-Lab/FOSCAR)) reads 2-bit and 4-bit caches on Hopper and
+  Blackwell. It published two ideas this kernel also uses: affine folding, which moves the scale
+  and offset off the individual values and onto the other operand or the output of each matrix
+  product, and, in its Hopper kernel (Appendix A.1), packing V by the transposed tile. It goes
+  further on both, with warp-specialized pipelines and 2-bit codes.
+- **vLLM** 0.36 ships `int8_per_token_head` and `int4_per_token_head` caches, read by Triton
+  kernels of its own. The 4-bit one rotates K and V before quantizing them.
+- **Block-GTQ** ([arXiv 2606.24033](https://arxiv.org/abs/2606.24033)) assigns bits to each rotary
+  block of the key by a query-key energy score. The band here is a fixed, much simpler rule from
+  a related observation.
 
 ## Limitations and future work
 
