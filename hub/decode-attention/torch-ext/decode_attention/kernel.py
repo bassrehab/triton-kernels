@@ -20,7 +20,9 @@ once per KV head, not once per query head.
 The cache can also hold 8-bit or 4-bit codes with a scale and an offset per cached token
 (`quantize_kv`), which is 2x or 4x fewer bytes to read. Codes are never converted to
 floating point: the query and the attention weights are split into 8-bit digits, and the
-matrix products run on integer tensor cores on the stored bytes.
+matrix products run on integer tensor cores on the stored bytes. Coded V can also be stored
+with the tokens of a block contiguous (`v_tokens_last`), which is faster to read on current
+Triton.
 
 Plain 4-bit codes are too coarse for K: much of a key is a part that is the same for every
 token, and the largest of it sits in the elements the rotary embedding turns most slowly.
@@ -75,6 +77,12 @@ def default_num_splits(rows: int, max_len: int) -> int:
 # times smaller than the error of 4-bit codes themselves.
 _DIGIT_LEVELS = tl.constexpr(16383.0)
 
+
+# subhadipmitra@, 2027-01-02: `v_tokens_last` needs this Triton. On 3.0 and 3.1 the layout is
+# slower than the usual one at every shape, and the compiler aborts the whole process on
+# tiles of 16 or more blocks, which autotune cannot recover from. 3.2 was not checked.
+_TOKENS_LAST_MIN_TRITON = (3, 3)
+
 # subhadipmitra@, 2026-12-30: elements a banded K row may keep at 8 bits. 32 is the 16
 # slowest rotary pairs: the fewest an 8-bit tensor-core product can contract, and enough
 # to stop 4-bit keys breaking a model (16 elements was not). 64 costs 16 more bytes per
@@ -98,11 +106,8 @@ def _digits_dot_codes(hi, lo, codes):
 
 
 @triton.jit
-def _load_nibbles(Cache, slot, stride_s, head_offset, t_mask, D: tl.constexpr, BLOCK_D: tl.constexpr):
-    """Load a 4-bit tile as two int8 tiles: the even elements, and 16 * (odd elements - 8)."""
-    offs_b = tl.arange(0, BLOCK_D // 2)
-    packed = tl.load(Cache + slot[:, None] * stride_s + head_offset + offs_b[None, :],
-                     mask=t_mask[:, None] & (offs_b[None, :] < D // 2), other=0)
+def _split_nibbles(packed):
+    """A tile of packed 4-bit codes as two int8 tiles: the even elements, and 16 * (odd elements - 8)."""
     # A banded cache is an int8 container; the masks below are written for unsigned bytes.
     packed = packed.to(tl.uint8, bitcast=True)
     # subhadipmitra@, 2026-12-30: masks only, no shifts. In the A100 code Triton 3.0
@@ -114,6 +119,15 @@ def _load_nibbles(Cache, slot, stride_s, head_offset, t_mask, D: tl.constexpr, B
     even = (packed & 0x0F).to(tl.uint8).to(tl.int8, bitcast=True)
     odd16 = ((packed ^ 0x80) & 0xF0).to(tl.uint8).to(tl.int8, bitcast=True)
     return even, odd16
+
+
+@triton.jit
+def _load_nibbles(Cache, slot, stride_s, head_offset, t_mask, D: tl.constexpr, BLOCK_D: tl.constexpr):
+    """Load a 4-bit tile as two int8 tiles: the even elements, and 16 * (odd elements - 8)."""
+    offs_b = tl.arange(0, BLOCK_D // 2)
+    packed = tl.load(Cache + slot[:, None] * stride_s + head_offset + offs_b[None, :],
+                     mask=t_mask[:, None] & (offs_b[None, :] < D // 2), other=0)
+    return _split_nibbles(packed)
 
 
 @triton.jit
@@ -148,7 +162,7 @@ def _load_qparams(QParams, slot, stride_s, head_offset, t_mask):
     # the number of rows are in the key because the best tile size depends on how long each
     # program's chunk is and how many programs run at once: tuned once per context length
     # only, a config chosen for one batch size ran up to 16% slow at another.
-    key=['L_BUCKET', 'NUM_SPLITS', 'ROWS_BUCKET', 'D', 'BLOCK_SIZE', 'K_BITS', 'V_BITS', 'K_BAND'],
+    key=['L_BUCKET', 'NUM_SPLITS', 'ROWS_BUCKET', 'D', 'BLOCK_SIZE', 'K_BITS', 'V_BITS', 'K_BAND', 'V_TLAST'],
 )
 @triton.jit
 def _decode_split_kernel(
@@ -178,6 +192,7 @@ def _decode_split_kernel(
     K_BAND: tl.constexpr,       # 0, or the number of K elements kept at 8 bits in a 4-bit row
     INTERLEAVED: tl.constexpr,  # rotary pairing; only decides which elements form the band
     BLOCK_N: tl.constexpr,      # width of the 4-bit K tile, in bytes
+    V_TLAST: tl.constexpr,      # coded V is stored [NUM_BLOCKS, NUM_HK, bytes, BLOCK_SIZE]
     # subhadipmitra@, 2026-12-30: BLOCK_T stays last. It comes from the autotune config, and
     # Triton 3.0 builds the tuning key from the arguments the caller passed, by position:
     # an autotuned argument placed before a key argument shifts every key after it.
@@ -343,13 +358,46 @@ def _decode_split_kernel(
             # stored by rows. FP16 has a transposing 16-bit load for that; bytes do not, and
             # Triton fetches them from shared memory one at a time. On A100 that gather, not
             # the digit arithmetic around it, is most of the gap to the bandwidth bound.
-            if V_BITS == 8:
+            # subhadipmitra@, 2027-01-02: V_TLAST removes that gather. The tokens of a block
+            # are then the contiguous dim, so the bytes go from global to shared memory to
+            # the tensor cores as stored, as a coded K does.
+            if V_TLAST:
+                # One table entry per block, not per token: chunks start on a block boundary.
+                t_blk = t0 + tl.arange(0, BLOCK_T // BLOCK_SIZE) * BLOCK_SIZE
+                blk = tl.load(BlockTable + b * stride_btb + t_blk // BLOCK_SIZE, mask=t_blk < end, other=0).to(tl.int64)
+                # subhadipmitra@, 2027-01-02: no token mask on the V load. With one, Triton
+                # 3.9.0 no longer copies the tile straight to shared memory, and the loop is
+                # longer than with the other layout. It is safe without: the step of a masked
+                # token is loaded as 0, so the digits its bytes meet are exactly 0. The
+                # bytes only have to be readable, hence block 0 for a bad block id.
+                blk = tl.where((blk >= 0) & (blk < NUM_BLOCKS), blk, 0)
+                offs_o = tl.arange(0, BLOCK_SIZE)
+                v_ptr = V + blk[None, :, None] * stride_vs + j * stride_vh + offs_o[None, None, :]
+                if V_BITS == 8:
+                    v_ptr += offs_d[:, None, None] * BLOCK_SIZE
+                    if BLOCK_D == D:
+                        v = tl.load(v_ptr)
+                    else:
+                        v = tl.load(v_ptr, mask=d_mask[:, None, None], other=0)
+                    v = tl.trans(tl.reshape(v, (BLOCK_D, BLOCK_T)))
+                else:
+                    offs_h = tl.arange(0, BLOCK_D // 2)
+                    v_ptr += offs_h[:, None, None] * BLOCK_SIZE
+                    if BLOCK_D == D:
+                        v = tl.load(v_ptr)
+                    else:
+                        v = tl.load(v_ptr, mask=(offs_h < D // 2)[:, None, None], other=0)
+                    v_even, v_odd16 = _split_nibbles(tl.reshape(v, (BLOCK_D // 2, BLOCK_T)))
+                    v_even, v_odd16 = tl.trans(v_even), tl.trans(v_odd16)
+            elif V_BITS == 8:
                 v = tl.load(V + slot[:, None] * stride_vs + j * stride_vh + offs_d[None, :], mask=kv_mask, other=0)
+            else:
+                v_even, v_odd16 = _load_nibbles(V, slot, stride_vs, j * stride_vh, t_mask, D, BLOCK_D)
+            if V_BITS == 8:
                 part = _digits_dot_codes(p_hi, p_lo, v) + 0.5 * p_sum
                 acc = acc * alpha[:, None] + part * p_unit[:, None]
                 acc_zero = acc_zero * alpha + tl.sum(p * (v_zero - 0.5 * v_step)[None, :], axis=1)
             else:
-                v_even, v_odd16 = _load_nibbles(V, slot, stride_vs, j * stride_vh, t_mask, D, BLOCK_D)
                 part_e = _digits_dot_codes(p_hi, p_lo, v_even) - 7.5 * p_sum
                 part_o = _digits_dot_codes(p_hi, p_lo, v_odd16) * 0.0625 + 0.5 * p_sum
                 acc_e = acc_e * alpha[:, None] + part_e * p_unit[:, None]
@@ -550,6 +598,7 @@ def decode_attention(
     k_qparams: Optional[torch.Tensor] = None,
     v_qparams: Optional[torch.Tensor] = None,
     interleaved: bool = False,
+    v_tokens_last: bool = False,
 ) -> torch.Tensor:
     """
     Decode attention: one query per sequence over that sequence's paged KV cache.
@@ -587,13 +636,23 @@ def decode_attention(
         Pairing convention of the rotary embedding that produced K, as given to
         `rope_kv_append` and `quantize_kv`. It only says which query elements meet the
         band of a banded K cache, and is ignored for every other format.
+    v_tokens_last : bool
+        The V cache holds codes in the layout (num_blocks, kv_heads, bytes, block_size),
+        which is `v_codes.permute(0, 2, 3, 1).contiguous()` of the usual one; the other
+        arguments, `v_qparams` included, do not change. Needs a block size that is a power
+        of two up to 32. With an 8-bit K cache it reads 1.20-1.34x faster on A100 (Triton
+        3.9.0, 8 sequences, 32,768 or more tokens); short contexts can be slower. Needs
+        Triton 3.3 or later.
 
     Returns
     -------
     torch.Tensor
         Output of shape (B, q_heads, D), same dtype as `q`.
     """
-    if q.dim() != 3 or k_cache.dim() != 4 or v_cache.dim() != 4 or k_cache.shape[:3] != v_cache.shape[:3]:
+    # subhadipmitra@, 2027-01-02: a view of a tokens-last cache in the usual dim order, so that
+    # one set of checks covers both layouts. The kernel gets the cache itself.
+    v_rows = v_cache.movedim(-1, 1) if v_tokens_last and v_cache.dim() == 4 else v_cache
+    if q.dim() != 3 or k_cache.dim() != 4 or v_cache.dim() != 4 or k_cache.shape[:3] != v_rows.shape[:3]:
         raise ValueError(f"expected q (B, q_heads, D) and 4-D caches with the same blocks and heads, got "
                          f"{tuple(q.shape)}, {tuple(k_cache.shape)} and {tuple(v_cache.shape)}")
     B, num_hq, D = q.shape
@@ -601,7 +660,17 @@ def decode_attention(
     if num_hk == 0 or num_hq % num_hk != 0:
         raise ValueError(f"q_heads ({num_hq}) must be a multiple of kv_heads ({num_hk})")
     k_bits, k_band = _cache_bits(k_cache, k_qparams, D, "k")
-    v_bits, _ = _cache_bits(v_cache, v_qparams, D, "v")
+    v_bits, _ = _cache_bits(v_rows, v_qparams, D, "v")
+    if v_tokens_last:
+        if v_bits == 0:
+            raise ValueError("v_tokens_last is a layout for codes; v_cache is floating point")
+        if tuple(int(x) for x in triton.__version__.split(".")[:2]) < _TOKENS_LAST_MIN_TRITON:
+            raise RuntimeError(f"v_tokens_last needs Triton 3.3 or later, found {triton.__version__}")
+        # A tile is a whole number of blocks, and the smallest tile is 32 tokens.
+        if block_size not in (1, 2, 4, 8, 16, 32):
+            raise ValueError(f"v_tokens_last needs a block size that is a power of two up to 32, got {block_size}")
+        if not v_cache.is_contiguous():
+            raise ValueError("a tokens-last v_cache must be contiguous")
     if block_table.dim() != 2 or block_table.shape[0] != B or block_table.is_floating_point():
         raise ValueError(f"block_table must be an integer tensor of shape ({B}, max_blocks)")
     if seq_lens.shape != (B,) or seq_lens.is_floating_point():
@@ -614,13 +683,15 @@ def decode_attention(
     # subhadipmitra@, 2026-12-30: the kernel addresses a token as one slot index times one
     # stride, which needs the block and offset dims to be laid out back to back. Copying a
     # cache to fix its layout would cost more than the attention, so refuse instead.
-    for cache in (k_cache, v_cache):
+    for cache in (k_cache,) if v_tokens_last else (k_cache, v_cache):
         if cache.stride(-1) != 1 or cache.stride(0) != block_size * cache.stride(1):
             raise ValueError("k_cache and v_cache must be contiguous over blocks, offsets and the head dim")
 
     out = q.new_empty(q.shape)
     if B == 0:
         return out
+    if num_blocks == 0:
+        return out.zero_()                # no token is readable
     q = q if q.stride(-1) == 1 else q.contiguous()
     block_table = block_table.contiguous()
     seq_lens = seq_lens.to(torch.int64).contiguous()
@@ -632,6 +703,8 @@ def decode_attention(
     rows = B * num_hk * num_gt
     num_splits = default_num_splits(rows, max_len) if num_splits is None else max(int(num_splits), 1)
     chunk = triton.cdiv(max_len, num_splits)
+    if v_tokens_last:
+        chunk = triton.cdiv(chunk, block_size) * block_size       # so that every tile starts on a block
 
     block_d = triton.next_power_of_2(D)
     # subhadipmitra@, 2026-12-30: an 8-bit tensor-core product contracts 32 elements at a
@@ -658,14 +731,15 @@ def decode_attention(
         num_blocks, block_table.shape[1] * block_size,
         q.stride(0), q.stride(1),
         k_cache.stride(1), k_cache.stride(2),
-        v_cache.stride(1), v_cache.stride(2),
+        # Per token slot and KV head, or per block and KV head for a tokens-last cache.
+        v_cache.stride(0 if v_tokens_last else 1), v_cache.stride(1 if v_tokens_last else 2),
         k_qparams.stride(1), k_qparams.stride(2),
         v_qparams.stride(1), v_qparams.stride(2),
         block_table.stride(0),
         triton.next_power_of_2(max_len), triton.next_power_of_2(rows),
         BLOCK_SIZE=block_size, D=D, BLOCK_D=block_d, BLOCK_G=_BLOCK_G,
         K_BITS=k_bits, V_BITS=v_bits, K_BAND=k_band, INTERLEAVED=bool(interleaved) and k_band > 0,
-        BLOCK_N=block_n,
+        BLOCK_N=block_n, V_TLAST=bool(v_tokens_last),
     )
     _decode_reduce_kernel[(rows,)](
         p_acc, p_max, p_sum, out,

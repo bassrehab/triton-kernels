@@ -82,13 +82,18 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
   slowest-rotating key elements at 8 bits. It needs the rotary dim to be the whole head dim.
   Writing it costs the same as the FP16 append from 4,096 tokens up. See the
   [decode-attention card](https://huggingface.co/kernels/bassrehab/decode-attention).
+- **V with tokens last**: with `v_tokens_last=True` and paged caches, V codes are written as
+  `(num_blocks, kv_heads, bytes, block_size)`. `bassrehab/decode-attention` reads that layout
+  1.20-1.34x faster on Triton 3.3 or later (8-bit K, 8 sequences, 32k or more tokens). The bytes
+  are the same, only placed differently. From 4,096 tokens the append takes 1.04x the time with
+  4-bit V and 1.21-1.26x with 8-bit V on llama3-8b, and 1.28-1.36x and 1.76-1.90x without GQA.
 
 ## Public API
 
 | Symbol | Purpose |
 |--------|---------|
 | `rope(q, k, cos, sin, interleaved=False)` | Rotate Q and K in one launch. Returns `(q_rot, k_rot)`. |
-| `rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping, interleaved=False, k_qparams=None, v_qparams=None)` | Rotate Q and K, write rotated K and V into the caches in place. Returns `q_rot`. |
+| `rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping, interleaved=False, k_qparams=None, v_qparams=None, v_tokens_last=False)` | Rotate Q and K, write rotated K and V into the caches in place. Returns `q_rot`. |
 | `rope_cos_sin(positions, rotary_dim, base=10000.0)` | Build the `(T, rotary_dim // 2)` rotation tables. |
 
 ## Conventions and layouts
@@ -113,8 +118,8 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100 (117/117) on Triton 3.0.0
-and on Triton 3.9.0, including more
-than 65,535 tokens and tensors past 2^31 elements. The quantized append adds two optional
-arguments, and the banded K format none; existing calls are unchanged. Source, roofline analysis, and writeup:
+**Version 1.** Load with `version=1`. Correctness validated on A100: 126/126 tests on
+Triton 3.9.0, and 124 on Triton 3.0.0, where the other 2 need a reader that Triton 3.3 brings.
+That includes more than 65,535 tokens and tensors past 2^31 elements. The quantized append
+adds three optional arguments; existing calls are unchanged. Source, roofline analysis, and writeup:
 <https://github.com/bassrehab/triton-kernels>.

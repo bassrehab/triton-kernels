@@ -12,6 +12,7 @@ same call writing FP16 and against quantizing in PyTorch after an unfused `rope`
     python benchmarks/bench_rope.py --shapes llama3-8b --tokens 1,4096
     python benchmarks/bench_rope.py --coded
     python benchmarks/bench_rope.py --banded        # K and V in different formats, with a banded 4-bit K
+    python benchmarks/bench_rope.py --tokens-last   # coded V in the usual layout against v_tokens_last
 """
 import argparse
 from typing import Dict, NamedTuple, Tuple
@@ -33,6 +34,7 @@ SHAPES = {
     "gpt-neox-20b": (64, 64, 96, 24),   # partial rotary (25%)
 }
 T_SWEEP = [1, 32, 256, 1024, 4096, 16384]
+BLOCK_SIZE = 16                         # tokens per cache block, where a cache is paged
 
 
 class Traffic(NamedTuple):
@@ -234,6 +236,29 @@ def bench_mixed_case(T: int, HQ: int, HK: int, D: int, R: int, dev: str = "cuda"
     return out
 
 
+def bench_tokens_last_case(T: int, HQ: int, HK: int, D: int, R: int, v_bits: int, slots: torch.Tensor,
+                           num_blocks: int, dev: str = "cuda") -> Tuple[float, float]:
+    """Append with 8-bit K and coded V into a paged cache. Milliseconds for (the usual layout, tokens last)."""
+    torch.manual_seed(0)
+    q = torch.randn(T, HQ, D, device=dev, dtype=torch.float16)
+    k = torch.randn(T, HK, D, device=dev, dtype=torch.float16)
+    v = torch.randn_like(k)
+    cos, sin = rope_cos_sin(torch.arange(T, device=dev), R)
+    dtype, width = (torch.int8, D) if v_bits == 8 else (torch.uint8, D // 2)
+    kc = torch.zeros(num_blocks, BLOCK_SIZE, HK, D, device=dev, dtype=torch.int8)
+    kq = torch.zeros(num_blocks, BLOCK_SIZE, HK, 2, device=dev, dtype=torch.float16)
+    vq = torch.zeros_like(kq)
+    out = []
+    for last in (False, True):
+        shape = (num_blocks, HK, width, BLOCK_SIZE) if last else (num_blocks, BLOCK_SIZE, HK, width)
+        vc = torch.zeros(shape, device=dev, dtype=dtype)
+        fn = lambda: rope_kv_append(q, k, v, cos, sin, kc, vc, slots, k_qparams=kq, v_qparams=vq,   # noqa: E731
+                                    v_tokens_last=last)
+        fn()
+        out.append(triton.testing.do_bench(fn))
+    return out[0], out[1]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shapes", nargs="*", default=list(SHAPES), choices=list(SHAPES))
@@ -241,6 +266,8 @@ def main() -> None:
     ap.add_argument("--coded", action="store_true", help="time the append into 8-bit and 4-bit caches")
     ap.add_argument("--banded", action="store_true",
                     help="time the append with K and V in different formats, including a banded 4-bit K")
+    ap.add_argument("--tokens-last", action="store_true",
+                    help="time the append with coded V in the usual layout against v_tokens_last")
     args = ap.parse_args()
 
     specs = get_gpu_specs()
@@ -248,6 +275,28 @@ def main() -> None:
     ceiling = copy_bandwidth()
     print(f"{specs.name}  |  triton {triton.__version__}  |  FP16")
     print(f"peak {peak:.0f} GB/s, plain copy reaches {ceiling:.0f} GB/s ({100 * ceiling / peak:.0f}%)")
+    if args.tokens_last:
+        num_blocks = 16384
+        for name in args.shapes:
+            HQ, HK, D, R = SHAPES[name]
+            print(f"\n{name}  (q_heads={HQ}, kv_heads={HK}, head_dim={D}, rotary_dim={R})  K 8-bit, "
+                  f"{num_blocks} blocks of {BLOCK_SIZE}")
+            print(f"  {'tokens':>16} | {'V8 usual':>9} {'last':>9} {'cost':>6} | "
+                  f"{'V4 usual':>9} {'last':>9} {'cost':>6}  (ms)")
+            for T in (int(t) for t in args.tokens.split(",")):
+                # Up to 64 tokens: one per sequence, as in decoding. More: whole blocks, as in prefill.
+                decode = T <= 64
+                if decode:
+                    slots = torch.randperm(num_blocks * BLOCK_SIZE, device="cuda")[:T]
+                else:
+                    blocks = torch.randperm(num_blocks, device="cuda")[:triton.cdiv(T, BLOCK_SIZE)]
+                    slots = (blocks[:, None] * BLOCK_SIZE + torch.arange(BLOCK_SIZE, device="cuda")).flatten()[:T]
+                (a8, b8), (a4, b4) = (bench_tokens_last_case(T, HQ, HK, D, R, bits, slots, num_blocks)
+                                      for bits in (8, 4))
+                print(f"  {T:>8} {'decode' if decode else 'prefill':>7} | {a8:>9.4f} {b8:>9.4f} {b8 / a8:>5.2f}x | "
+                      f"{a4:>9.4f} {b4:>9.4f} {b4 / a4:>5.2f}x")
+        print("\ncost = tokens-last time / usual time.")
+        return
     if args.banded:
         for name in args.shapes:
             HQ, HK, D, R = SHAPES[name]

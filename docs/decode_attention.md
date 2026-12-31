@@ -19,6 +19,12 @@ more tokens a 4-bit cache is 1.33-1.47x faster than FP16 on Triton 3.9.0 (1.12-1
 Triton 3.0.0); with one sequence it is about level on GQA shapes. It stays well short of
 its own bandwidth bound: see [Quantized KV cache](#quantized-kv-cache-8-bit-and-4-bit).
 
+**On Triton 3.3 or later, store coded V with tokens last.** It is an option
+(`v_tokens_last=True`) and off by default. With 8-bit K and 4-bit V, 8 sequences and 32k or
+more tokens, it takes the speedup over FP16 from 1.19-1.32x to 1.50-1.62x, which is faster
+than plain 4-bit K and V in the usual layout. See
+[V with tokens last](#v-with-tokens-last).
+
 **4 bits is safe for V, not for plain K.** On the three models measured, 8-bit K with 4-bit
 V moves perplexity by 1-2%. Plain 4-bit K costs 4-8% on two of them and breaks the third.
 A banded 4-bit K, which keeps its 32 or 64 slowest-rotating elements at 8 bits, does not:
@@ -29,7 +35,8 @@ with a band of 64 it is level with 8-bit K, in 3.0x less memory than FP16 agains
 decode loop takes about 27 ms a token whatever the cache holds, so at equal batch the
 format rarely shows. At equal memory it does: 56 GiB of cache at 32,768 tokens holds 14
 sequences in FP16 and 35 as 8-bit K with 4-bit V, which decode 1.58x the tokens per
-second at 0.3-0.7% of perplexity. See [In a model](#in-a-model).
+second at 0.3-0.7% of perplexity, or 1.90x with V stored tokens last. See
+[In a model](#in-a-model).
 
 Everything here was measured on two software stacks, and each number says which:
 Triton 3.0.0 with PyTorch 2.4.1, and Triton 3.9.0 with PyTorch 2.16.0, which is what
@@ -190,7 +197,8 @@ out = decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_len=1
                        k_qparams=k_qparams, v_qparams=v_qparams)
 ```
 
-Which to use: 8-bit K with 4-bit V is the fastest safe choice. A banded 4-bit K is 14-22%
+Which to use: 8-bit K with 4-bit V is the fastest safe choice, with V
+[stored tokens last](#v-with-tokens-last) on Triton 3.3 or later. A banded 4-bit K is 14-22%
 smaller and somewhat slower. Plain 4-bit K is the fastest and smallest, and loses accuracy;
 see [Accuracy on a model](#accuracy-on-a-model).
 
@@ -396,6 +404,49 @@ point where the autotuner picked a config 26% slower in one pass. The plain form
 unchanged by this work: FP16, 8-bit and 4-bit take 0.663, 0.570 and 0.456 ms at llama3-8b
 with 8 sequences and 32,768 tokens, against 0.661, 0.569 and 0.456 before.
 
+### V with tokens last
+
+```python
+v_last = v_codes.permute(0, 2, 3, 1).contiguous()     # (blocks, kv_heads, bytes, block_size)
+out = decode_attention(q, k_codes, v_last, block_table, seq_lens, max_seq_len=1024,
+                       k_qparams=k_qparams, v_qparams=v_qparams, v_tokens_last=True)
+```
+
+The same codes in another order: inside each block, the bytes of one element for
+consecutive tokens sit next to each other. The product for V contracts over tokens, so
+this is the order the tensor cores want, and the bytes go from global memory to shared
+memory to the tensor cores without the single-byte loads described
+[below](#why-it-is-not-4x-faster). Memory, step and zero, and accuracy do not change.
+`rope_kv_append(..., v_tokens_last=True)` writes this layout directly.
+
+A100, Triton 3.9.0 with PyTorch 2.16.0, block size 16, scattered pages. "Gain" is the usual
+layout's time divided by the tokens-last time:
+
+| Shape (Q / KV heads) | Sequences | Context | K 8-bit, V 8-bit: gain | vs FP16 | K 8-bit, V 4-bit: gain | vs FP16 |
+|---|---|---|---|---|---|---|
+| llama3-8b (32 / 8) | 8 | 8,192 | 1.22-1.39x | 1.26-1.34x | 1.13-1.16x | 1.31-1.40x |
+| llama3-8b (32 / 8) | 8 | 32,768 | 1.26x | 1.46x | 1.20x | 1.58-1.59x |
+| llama3-8b (32 / 8) | 8 | 131,072 | 1.28x | 1.51x | 1.24x | 1.61-1.62x |
+| llama2-7b (32 / 32) | 8 | 32,768 | 1.34x | 1.39x | 1.25x | 1.50x |
+| llama2-7b (32 / 32) | 8 | 131,072 | 1.34x | 1.37x | 1.26x | 1.50x |
+| llama3-8b (32 / 8) | 1 | 32,768 | 1.17-1.18x | 1.17x | 1.10-1.11x | 1.17-1.19x |
+| llama3-8b (32 / 8) | 1 | 131,072 | 1.25x | 1.17x | 1.17x | 1.20x |
+| llama2-7b (32 / 32) | 1 | 131,072 | 1.29x | 1.35x | 1.39x | 1.51x |
+
+llama3-8b was run twice, llama2-7b once.
+
+- **Use it with 8-bit K.** A 4-bit K gains little: 1.01-1.06x with a band of 64, 1.05-1.07x
+  plain, and 0.93-0.98x with a band of 32, all with 8 sequences at 32,768 tokens and above.
+- **Short contexts lose.** On llama3-8b, one sequence at 8,192 tokens or fewer, and 8
+  sequences at 2,048, mostly run at 0.84-0.96x. Those calls are launch-bound, so that is
+  about 0.01 ms a call.
+- **It needs Triton 3.3 or later**, and `decode_attention` raises an error below that. On
+  Triton 3.0.0 the layout was slower at 32,768 tokens and above in every format (0.62-0.85x),
+  and some tile sizes abort the compiler, which would take the process down with it.
+- **The block size must be a power of two, up to 32**, and V must be 8-bit or 4-bit codes.
+- **Appending costs more**, mostly for 8-bit V and for prefill. See
+  [rope.md](rope.md#v-with-tokens-last).
+
 ### Why it is not 4x faster
 
 ![Decode attention by cache format](figures/decode_attention_formats.png)
@@ -425,10 +476,10 @@ That analysis is of the code Triton 3.0.0 generates. Triton 3.9.0 was not taken 
 same way, but the asymmetry is still there: 0.57 ms with K in 8 bits and V in FP16, 0.81 ms
 the other way round.
 
-Storing V with tokens last inside each block makes those columns contiguous. Two prototypes
-of that were slower in Triton 3.0 (the better one took 0.77 ms against 0.61 ms for 8-bit),
-and its 4-bit form crashed the compiler at tiles of 128 tokens or more, so the cache keeps
-one layout.
+Storing V with tokens last inside each block makes those columns contiguous, and removes
+the gather on Triton 3.3 and later: see [V with tokens last](#v-with-tokens-last). Triton 3.0
+compiles that layout to a longer loop than the usual one, so it is an option and not the
+default.
 
 ## In a model
 
@@ -558,6 +609,30 @@ has left beside 15 GiB of Llama-3.1-8B weights with some headroom (peak allocati
   at 32,768 tokens (one pass): FP16 64 sequences at 1,586; 8-bit K with 4-bit V 163 at
   2,266 (1.43x); a band of 64 190 at 2,392 (1.51x); the PyTorch loop 64 at 542.
 
+**With V stored tokens last** the same memory decodes about a fifth more. A separate run,
+which measured both layouts side by side, two passes at 32,768 tokens on Triton 3.9.0:
+
+| Cache (56 GiB) | Sequences | Usual layout | Tokens last | Gain | Tokens last vs FP16 | Perplexity vs model |
+|---|---|---|---|---|---|---|
+| FP16 | 14 | 285 tok/s | | | 1.00x | 1.000x |
+| 8-bit K, 8-bit V | 27 | 399-400 tok/s | 482-484 tok/s | 1.21x | 1.69x | 1.001x |
+| 8-bit K, 4-bit V | 35 | 448 tok/s | 541-542 tok/s | 1.21x | 1.90x | 1.007x |
+| 4-bit K with a band of 64, 4-bit V | 41 | 449-450 tok/s | 456-458 tok/s | 1.02x | 1.60x | 1.009x |
+
+- **8-bit K with 4-bit V becomes the clear choice**: 1.90x the tokens per second of FP16 in
+  the same memory, level with plain 4-bit K and V in the usual layout (546-547), which is not
+  safe. The band still holds more sequences, and decodes fewer tokens.
+- **The other sizes agree** (one pass each). At 8,192 tokens, 8-bit K with 4-bit V goes from
+  1,586 to 1,964 tokens per second (1.24x, and 1.73x of FP16), and 8-bit K and V from 1,532 to
+  1,865. On Qwen2.5-1.5B at 32,768 tokens it goes from 2,259 to 2,794 (1.24x, and 1.76x of
+  FP16), and 8-bit K and V from 2,129 to 2,689.
+- **At equal batch it hardly shows.** With 8 sequences at 32,768 tokens, 8-bit K and V go
+  from 32.1 to 29.6 ms a step, but 8-bit K with 4-bit V stays at 29.7-30.0 ms: its attention
+  is already down at the loop's floor. At 16,384 tokens or fewer, or with one sequence, tokens
+  last is 0.2-0.6 ms a step slower, from its append and from launch-bound reads.
+- **The answers are the same.** Over 15,360 scored tokens in 1,024-token windows, perplexity
+  is 1.000x of the model's with 8-bit V and 1.006x with 4-bit V, in either layout.
+
 **Triton 3.0.0** (one pass, 32,768 tokens, the same sequence counts). FP16 decodes 280
 tokens per second; 8-bit K with 4-bit V 394 (1.41x); a band of 64 356 (1.27x); a band of
 32 356 (1.27x); plain 4-bit 489 (1.75x). A band reads more slowly on Triton 3.0.0, so
@@ -591,9 +666,14 @@ measure the kernel and not the quantizer. They cover every pairing of FP16, 8-bi
 for K and V, tokens with their own offsets and ranges from 1e-3 to 3, head dims of 16 and
 32, BF16 queries, and a sequence whose every block id is invalid.
 
-All 127 tests pass on A100, on Triton 3.0.0 with PyTorch 2.4.1 and on Triton 3.9.0 with
-PyTorch 2.16.0. 115 of them also run without a GPU. One of them checks that the Hub copy
-of the kernel matches the source.
+V stored tokens last is checked against the same reference, for every K format with 8-bit
+and 4-bit V, over block sizes 1 to 32, bad block ids, empty sequences, every autotune config,
+a 100,000-token context and a cache past 2^31 bytes.
+
+All 176 tests pass on A100 with Triton 3.9.0 and PyTorch 2.16.0; 161 of them also run without
+a GPU. On Triton 3.0.0 with PyTorch 2.4.1, 128 pass and the 48 that read V tokens last are
+skipped, because that layout needs Triton 3.3. One test checks that the Hub copy of the
+kernel matches the source.
 
 ```bash
 pytest tests/test_decode_attention.py -v                      # GPU
@@ -610,6 +690,7 @@ python benchmarks/bench_decode_attention.py
 python benchmarks/bench_decode_attention.py --sweep-splits
 python benchmarks/bench_decode_attention.py --compare-formats      # FP16 vs 8-bit vs 4-bit
 python benchmarks/bench_decode_attention.py --kv-bits 4            # 4-bit against the baselines
+python benchmarks/bench_decode_attention.py --compare-layouts      # V codes: usual layout vs tokens last
 python benchmarks/roofline/decode_attention_roofline.py --batch 8 \
     --output docs/figures/decode_attention_roofline.png
 python benchmarks/roofline/decode_attention_roofline.py --formats --batch 8 \
@@ -626,6 +707,8 @@ python benchmarks/bench_decode_in_model.py windows --model $M --out windows.json
 python benchmarks/bench_decode_in_model.py long --model $M --batches 8,1 --out long.json
 python benchmarks/bench_decode_in_model.py long --model $M --batches 8,1 --backend torch --out long_torch.json
 python benchmarks/bench_decode_in_model.py capacity --model $M --contexts 32768 --kv-gib 56 --out capacity.json
+python benchmarks/bench_decode_in_model.py capacity --model $M --contexts 32768 --kv-gib 56 \
+    --formats fp16,k8v8,k8v8tl,k8v4,k8v4tl,band64,band64tl --out capacity_layouts.json   # tl = V tokens last
 ```
 
 `--backend reference` runs the same loop on the PyTorch references of both kernels, which
@@ -634,7 +717,10 @@ needs no GPU and is how the harness itself was checked.
 ## Limitations and future work
 
 - **Coded caches are instruction-bound.** A 4-bit cache runs at about a third of its
-  bandwidth bound. The gap is the byte gather for V described above.
+  bandwidth bound. Storing V tokens last removes the byte gather for V, not the rest.
+- **V tokens last is one more layout to keep track of.** The append and the read must be
+  given the same flag; the shape check catches a mismatch on ordinary shapes. The layout
+  has been timed on Triton 3.9.0 only. On 3.3-3.8 it was compiled, not run.
 - **No FP8.** The 8-bit format is linear integer codes.
 - **Plain 4-bit K loses accuracy**, and breaks some models. Use 8-bit K or a banded 4-bit
   K: see [Accuracy on a model](#accuracy-on-a-model).

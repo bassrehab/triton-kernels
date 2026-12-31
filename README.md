@@ -33,7 +33,7 @@ Custom kernels help by:
 | [`fused_moe_forward`](triton_kernels/moe/fused_moe.py) | Fused MoE dispatch (router + experts) | **up to 9.1x** |
 | [`w4a16_gemm`](triton_kernels/w4a16.py) | W4A16 4-bit weight-only GEMM (GPTQ/AWQ) | **1.2-1.3x vs FP16 (decode)**, 4x less weight memory |
 | [`rope_kv_append`](triton_kernels/rope.py) | Fused RoPE + KV-cache append | **4.5-8.0x** (1.1-1.3x vs unfused Triton) |
-| [`decode_attention`](triton_kernels/decode_attention.py) | Decode attention over a paged KV cache (GQA); FP16, 8-bit or 4-bit KV | **1.1-3.8x**, 0.86-1.47x vs FlashAttention; 8-bit K + 4-bit V: 2.6x less memory, 1.2-1.3x faster at batch 8, within 2% perplexity on three models; banded 4-bit K: 3.0-3.3x less memory, 1.1-1.3x faster; plain 4-bit K is fastest (1.3-1.5x) but breaks some models; written directly by `rope_kv_append`. Inside Llama-3.1-8B at 32k tokens, the same 56 GiB of cache holds 2.5x the sequences and decodes 1.6x the tokens per second |
+| [`decode_attention`](triton_kernels/decode_attention.py) | Decode attention over a paged KV cache (GQA); FP16, 8-bit or 4-bit KV | **1.1-3.8x**, 0.86-1.47x vs FlashAttention; 8-bit K + 4-bit V: 2.6x less memory, 1.2-1.3x faster at batch 8, within 2% perplexity on three models; banded 4-bit K: 3.0-3.3x less memory, 1.1-1.3x faster; plain 4-bit K is fastest (1.3-1.5x) but breaks some models; written directly by `rope_kv_append`. Inside Llama-3.1-8B at 32k tokens, the same 56 GiB of cache holds 2.5x the sequences and decodes 1.6x the tokens per second, or 1.9x with V stored tokens last (Triton 3.3+) |
 
 ## On the Hugging Face Kernel Hub
 

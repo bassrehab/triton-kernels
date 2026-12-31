@@ -37,6 +37,18 @@ requires_triton = pytest.mark.skipif(
 )
 
 
+def _triton_version():
+    try:
+        import triton
+    except ImportError:
+        return (0, 0)
+    return tuple(int(x) for x in triton.__version__.split(".")[:2])
+
+
+# `rope_kv_append` writes the tokens-last layout on any Triton; reading it back needs 3.3.
+requires_tokens_last = pytest.mark.skipif(_triton_version() < (3, 3), reason="v_tokens_last needs Triton 3.3")
+
+
 @pytest.fixture(autouse=True)
 def _pin_config_in_interpreter(monkeypatch):
     # subhadipmitra@, 2026-12-30: autotune times configs through the GPU driver, which the
@@ -288,7 +300,8 @@ class TestRopeKVAppend:
         k_cache, v_cache = self._cache(T, HK, D), self._cache(T, HK, D)
         q_fused = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache,
                                  torch.arange(T, device=DEVICE))
-        assert torch.equal(q_fused, q_rot) and torch.equal(k_cache, k_rot)
+        _assert_close(q_fused, q_rot)                                     # not exact: see the banded test
+        assert torch.equal(k_cache, k_rot)
 
     def test_every_autotune_config(self, monkeypatch):
         from triton_kernels.rope import _ROPE_CONFIGS, _rope_kv_append_kernel
@@ -446,7 +459,11 @@ class TestRopeKVAppendCoded:
         v_cache, v_qp = self._cache(v_bits, (T + 4,), HK, D)
         q_out = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, interleaved,
                                k_qparams=k_qp, v_qparams=v_qp)
-        assert torch.equal(q_out, q_fp)
+        # subhadipmitra@, 2027-01-02: the two calls may be tuned to different configs, and the
+        # compiler may fuse either product of y2 = x2 * cos + x1 * sin. On A100 that moves about
+        # 1 rotated Q value in 15,000 by the last bit or two, so Q is compared with a tolerance.
+        # What reaches the cache was the same bytes under every config, and stays exact below.
+        _assert_close(q_out, q_fp)
         written = slice(2, 2 + T)
         codes, qparams = quantize_kv(k_fp[written], 4, band=band, interleaved=interleaved)
         assert torch.equal(k_cache[written], codes) and torch.equal(k_qp[written], qparams)
@@ -484,6 +501,83 @@ class TestRopeKVAppendCoded:
         k_rot = rope_reference(k, cos, sin, interleaved).float()
         stored = k_values.view(-1, HK, D)[slots]
         assert (stored - k_rot).norm() / k_rot.norm() < 0.1
+
+    def _tokens_last_cache(self, bits, blocks, block, HK, D):
+        dtype, width = {8: (torch.int8, D), 4: (torch.uint8, D // 2)}[bits]
+        return torch.full((blocks, HK, width, block), self.FILL[dtype], device=DEVICE, dtype=dtype)
+
+    @pytest.mark.parametrize("v_bits", [8, 4])
+    @pytest.mark.parametrize("T,HQ,HK,D,blocks,block", [
+        (20, 8, 4, 128, 3, 16),         # the common shape
+        (9, 12, 5, 80, 4, 8),           # head dim not a power of two; heads do not fill a tile
+        (11, 32, 8, 64, 5, 5),          # a block size that is not a power of two can still be written
+    ])
+    def test_tokens_last_v_holds_the_same_bytes(self, v_bits, T, HQ, HK, D, blocks, block):
+        from triton_kernels.rope import rope_kv_append
+
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, D)
+        slots = torch.randperm(blocks * block, device=DEVICE)[:T]
+        slots[2], slots[4] = -1, blocks * block + 3                       # neither may be written
+        caches = []
+        for tokens_last in (False, True):
+            k_cache, k_qp = self._cache(8, (blocks, block), HK, D)
+            v_cache, v_qp = self._cache(v_bits, (blocks, block), HK, D)
+            if tokens_last:
+                v_cache = self._tokens_last_cache(v_bits, blocks, block, HK, D)
+            q_out = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, k_qparams=k_qp, v_qparams=v_qp,
+                                   v_tokens_last=tokens_last)
+            caches.append((q_out, k_cache, k_qp, v_qp, v_cache.permute(0, 3, 1, 2) if tokens_last else v_cache))
+        usual, last = caches
+        _assert_close(last[0], usual[0])                                  # not exact: see the banded test
+        for a, b in zip(usual[1:], last[1:]):
+            assert torch.equal(a, b)                                      # untouched slots included
+
+    @requires_tokens_last
+    @pytest.mark.parametrize("v_bits", [8, 4])
+    def test_tokens_last_v_is_read_back_by_decode_attention(self, v_bits):
+        from reference.decode_attention_reference import decode_attention_reference
+        from triton_kernels.decode_attention import decode_attention
+        from triton_kernels.rope import rope_kv_append
+
+        T, HQ, HK, D, block = 24, 8, 2, 128, 8
+        q, k, v, cos, sin = _inputs(T, HQ, HK, D, D)
+        k_cache, k_qp = self._cache(8, (4, block), HK, D)
+        v_cache, v_qp = self._tokens_last_cache(v_bits, 4, block, HK, D), self._cache(v_bits, (4, block), HK, D)[1]
+        table = torch.tensor([[2, 0, 3]], device=DEVICE)
+        slots = table[0, torch.arange(T, device=DEVICE) // block] * block + torch.arange(T, device=DEVICE) % block
+        q_rot = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slots, k_qparams=k_qp, v_qparams=v_qp,
+                               v_tokens_last=True)
+        lens = torch.tensor([T], device=DEVICE)
+        out = decode_attention(q_rot[-1:], k_cache, v_cache, table, lens, k_qparams=k_qp, v_qparams=v_qp,
+                               v_tokens_last=True)
+        k_values = dequantize_kv_reference(k_cache, k_qp, 8)
+        v_values = dequantize_kv_reference(v_cache.permute(0, 3, 1, 2), v_qp, v_bits)
+        _assert_close(out, decode_attention_reference(q_rot[-1:], k_values, v_values, table, lens))
+        # And what was stored is V, to the accuracy of the format.
+        stored = v_values.reshape(-1, HK, D)[slots]
+        assert (stored - v.float()).norm() / v.float().norm() < (0.01 if v_bits == 8 else 0.15)
+
+    def test_tokens_last_v_rejects_what_it_cannot_store(self):
+        from triton_kernels.rope import rope_kv_append
+
+        T, H, D = 3, 4, 64
+        q, k, v, cos, sin = _inputs(T, H, H, D, D)
+        slots = torch.arange(T, device=DEVICE)
+        k_cache, _ = self._cache(0, (2, 8), H, D)
+        v_cache, v_qp = self._cache(8, (2, 8), H, D)
+        last = self._tokens_last_cache(8, 2, 8, H, D)
+
+        def append(kc, vc, qp):
+            rope_kv_append(q, k, v, cos, sin, kc, vc, slots, v_qparams=qp, v_tokens_last=True)
+
+        with pytest.raises(ValueError, match="v_tokens_last needs"):
+            append(k_cache, torch.zeros_like(k_cache), None)              # FP16
+        with pytest.raises(ValueError, match="v_tokens_last needs"):
+            append(k_cache, v_cache.permute(0, 2, 3, 1), v_qp)            # not contiguous
+        with pytest.raises(ValueError, match="v_cache must be"):
+            append(k_cache, v_cache, v_qp)                                # the usual layout
+        with pytest.raises(ValueError, match="same slots and heads"):
+            append(k_cache.view(-1, H, D), last, v_qp)                    # K is not paged
 
     def test_banded_k_rejects_what_it_cannot_store(self):
         from triton_kernels.rope import rope_kv_append
