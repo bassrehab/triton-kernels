@@ -19,8 +19,10 @@ more tokens a 4-bit cache is 1.33-1.47x faster than FP16 on Triton 3.9.0 (1.12-1
 Triton 3.0.0); with one sequence it is about level on GQA shapes. It stays well short of
 its own bandwidth bound: see [Quantized KV cache](#quantized-kv-cache-8-bit-and-4-bit).
 
-**4 bits is safe for V, not for K.** On the two models measured, 8-bit K with 4-bit V moves
-perplexity by 1-2%. 4-bit K costs 8% on one model and breaks the other. See
+**4 bits is safe for V, not for plain K.** On the three models measured, 8-bit K with 4-bit
+V moves perplexity by 1-2%. Plain 4-bit K costs 4-8% on two of them and breaks the third.
+A banded 4-bit K, which keeps its 32 or 64 slowest-rotating elements at 8 bits, does not:
+with a band of 64 it is level with 8-bit K, in 3.0x less memory than FP16 against 2.6x. See
 [Accuracy on a model](#accuracy-on-a-model) before choosing a format.
 
 Everything here was measured on two software stacks, and each number says which:
@@ -175,20 +177,39 @@ v_codes, v_qparams = quantize_kv(v_cache, bits=4)     # uint8 (blocks, block_siz
                                                       # qparams: (blocks, block_size, kv_heads, 2)
 out = decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_len=1024,
                        k_qparams=k_qparams, v_qparams=v_qparams)
+
+# Smaller: 4-bit keys that keep their 32 slowest-rotating elements at 8 bits.
+k_codes, k_qparams = quantize_kv(k_cache, bits=4, band=32)    # int8 (..., 32 + (D - 32) // 2), qparams (..., 4)
+out = decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_len=1024,
+                       k_qparams=k_qparams, v_qparams=v_qparams)
 ```
+
+Which to use: 8-bit K with 4-bit V is the fastest safe choice. A banded 4-bit K is 14-22%
+smaller and somewhat slower. Plain 4-bit K is the fastest and smallest, and loses accuracy;
+see [Accuracy on a model](#accuracy-on-a-model).
 
 ### Format
 
 Each cached token of each KV head, one row of `D` values, gets its own range:
 `value = step * code + zero`. The step and zero are stored in FP16 next to the codes.
 
-| Format | Codes | Bytes per row of D = 128 | K + V memory vs FP16 |
-|---|---|---|---|
-| FP16 | none | 256 | 1x |
-| 8-bit | int8, -128 to 127 | 128 + 4 | 1.94x less |
-| 4-bit | 0 to 15, two per byte, element 2i in the low nibble | 64 + 4 | 3.76x less |
+| Format | Codes | Bytes per row of D = 128 |
+|---|---|---|
+| FP16 | none | 256 |
+| 8-bit | int8, -128 to 127 | 128 + 4 |
+| 4-bit | 0 to 15, two per byte, element 2i in the low nibble | 64 + 4 |
+| 4-bit with a band of 64 (K only) | 64 elements as 8-bit codes, then the other 64 as 4-bit codes | 64 + 32 + 8 |
+| 4-bit with a band of 32 (K only) | 32 elements as 8-bit codes, then the other 96 as 4-bit codes | 32 + 48 + 8 |
 
 K and V can use different formats, and either can stay in FP16.
+
+**The band.** A banded K row keeps the 32 or 64 elements that the rotary embedding turns
+most slowly (the last 16 or 32 rotary pairs) at 8 bits, with a step and zero of their own.
+The other elements are 4-bit codes with a second step and zero, so a banded row has four
+qparams. The band's codes come first in the row, in ascending element order.
+`quantize_kv(k, bits=4, band=32)` writes it, and `decode_attention` recognises it by its
+width. Both take `interleaved`, the pairing convention of the rotary embedding, because
+that decides which elements are the slow ones. The head dim must be at least twice the band.
 
 The 8-bit format is linear integer codes, not FP8. The kernel cannot read an FP8 cache, and
 nothing here is a comparison with one. Triton does not compile the FP8 E4M3 type for A100.
@@ -196,43 +217,63 @@ nothing here is a comparison with one. Triton does not compile the FP8 E4M3 type
 ### Accuracy on a model
 
 Teacher-forced perplexity on the WikiText-2 test set, in 1,024-token windows with the
-second half of each window scored (30,720 scored tokens). Every attention layer reads K and
-V after a round trip through the format, with K quantized after the rotary embedding, as
-`rope_kv_append` stores it. The round trip is the PyTorch reference of the format
-(`quantize_kv_reference`, `dequantize_kv_reference`) inside a Hugging Face model in FP32 on
-a laptop. The Triton kernel is not in this loop; the tests bound its own error separately.
+second half of each window scored. Every attention layer reads K and V after a round trip
+through the format, with K quantized after the rotary embedding, as `rope_kv_append` stores
+it. The round trip is the PyTorch reference of the format (`quantize_kv_reference`,
+`dequantize_kv_reference`) inside a Hugging Face model on a laptop. The Triton kernel is
+not in this loop; the tests bound its own error separately.
 
-| K / V format | SmolLM2-135M (9 / 3 heads, D = 64) | Qwen2.5-1.5B (12 / 2 heads, D = 128) | K + V memory at D = 128 |
-|---|---|---|---|
-| FP | perplexity 14.01 | perplexity 8.43 | 1x |
-| 8-bit / 8-bit | 1.001x | 1.008x | 1.94x less |
-| FP / 4-bit | 1.006x | 1.009x | |
-| 8-bit / 4-bit | 1.006x | 1.018x | 2.56x less |
-| 4-bit / FP | 1.075x | 2,700x (broken) | |
-| 4-bit / 4-bit | 1.082x | 2,600x (broken) | 3.76x less |
+Perplexity relative to the same model in floating point:
 
-- **Use 8-bit K with 4-bit V.** It is within 2% of FP perplexity on both models, takes 2.56x
-  less memory than FP16, and on llama3-8b shapes with 8 sequences and 32,768 tokens runs
-  1.17x faster than FP16 (A100, Triton 3.9.0).
-- **4-bit V is cheap.** About 1% on both models.
-- **4-bit K is not safe with one range per token.** SmolLM2-135M loses 8%. Qwen2.5-1.5B
-  stops working: its next token agrees with the FP model 0.4% of the time.
-- **One layer breaks Qwen2.5-1.5B.** Its first layer's keys have a norm near 740, against
-  16-20 in the middle and last layers, so the same relative error is a far larger absolute
-  error in the attention scores. With 4-bit K in any one other layer, perplexity moves by
-  about 3% at most (one window). With the first layer's K at 8 bits and the rest at 4,
-  perplexity is 1.20x; with the first two layers at 8 bits, 1.12x (10,240 scored tokens).
-  Each layer has its own cache tensors, so mixing formats by layer needs no kernel change,
-  but it does not recover all of the loss.
+| K format | V format | SmolLM2-135M (D = 64) | Qwen2.5-1.5B (D = 128) | Llama-3.1-8B (D = 128) | K + V memory at D = 128 |
+|---|---|---|---|---|---|
+| 8-bit | 8-bit | 1.001x | 1.008x | 1.000x | 1.94x less |
+| 8-bit | 4-bit | 1.006x | 1.018x | 1.007x | 2.56x less |
+| 4-bit, band of 64 | 4-bit | head dim too small | 1.012x | 1.009x | 2.98x less |
+| 4-bit, band of 32 | 4-bit | 1.009x | 1.018x | 1.027x | 3.28x less |
+| 4-bit | 4-bit | 1.082x | 2,600x (broken) | 1.043x | 3.76x less |
 
-The speedups quoted for "a 4-bit cache" on this page are for K and V both at 4 bits. They
-measure the kernel, not a configuration to deploy as it is.
+Scored tokens: 30,720 for the first two models (FP32), 15,360 for Llama-3.1-8B (FP16).
+Floating-point perplexities are 14.01, 8.43 and 5.45.
 
-**Longer context does not change it.** Qwen2.5-1.5B in 4,096-token windows (24,576 scored
-tokens): 8-bit / 8-bit 1.008x, 8-bit / 4-bit 1.017x, and 4-bit K broken as before.
+- **4-bit V is cheap.** With K in floating point it costs 0.6-0.9% on the two small models.
+- **Plain 4-bit K is not safe.** It costs 4-8% where it works, and Qwen2.5-1.5B stops
+  working: its next token agrees with the floating-point model 0.4% of the time.
+- **A band of 32 fixes that.** No model breaks, and the two small ones are level with
+  8-bit K. Llama-3.1-8B recovers about 40% of what plain 4-bit K loses.
+- **A band of 64 is level with 8-bit K** on both models it fits, in 14% less memory than
+  8-bit K with 4-bit V.
 
-This is two small models and one metric. Nothing here says how a Llama-3-class model
-behaves.
+**Why keys need it.** Most of a key is the same for every token. Before the rotary
+embedding, 51-100% of the keys' energy in every layer of all three models is in their
+mean over tokens. With one range per row, that fixed part sets the step, and the part that
+differs between tokens, which is what attention reads, falls between two 4-bit codes. In
+Qwen2.5-1.5B's first layer the fixed part is everything (keys of norm 780, against about
+20 in most later layers) and it sits in the 8 slowest rotary pairs, where it survives the
+rotation as a near-constant. Quantizing that layer's keys to plain 4 bits scrambles its
+attention; with 4-bit K in any one other layer, perplexity moves by about 3% at most.
+
+A band takes those elements out of the 4-bit range. On Llama-3.1-8B the fixed part is
+spread over many pairs, so a band of 32 helps less, and a band of 64 works mostly by
+giving half the row 8 bits.
+
+**What else was tried**, on 5,000-10,000 scored tokens per model:
+
+| K scheme (V at 4 bits) | SmolLM2-135M | Qwen2.5-1.5B | Llama-3.1-8B | Why not |
+|---|---|---|---|---|
+| One range per group of 32 elements | 1.038x | 280x | not run | does not fix the first layer |
+| A fixed rotation of the key (Hadamard) | 1.034x | 930x | 1.028x | spreads the fixed part, does not remove it |
+| Subtract the mean key, then rotate | 1.033x | 1.022x | 1.028x | needs calibration per model, and a correction per token on every read |
+| Band of 16 elements | 1.036x | 2.8x | 1.038x | too narrow |
+
+**Longer context does not change the picture.** Qwen2.5-1.5B in 4,096-token windows
+(24,576 scored tokens): 8-bit K and V 1.008x, 8-bit K with 4-bit V 1.017x, and plain 4-bit
+K broken as before. The banded formats were measured at 1,024 tokens only.
+
+The speedups quoted for "a 4-bit cache" on this page are for K and V both in plain 4 bits.
+They measure the kernel, not a configuration to deploy.
+
+This is three models and one metric.
 
 ### How it works
 
@@ -256,6 +297,12 @@ behaves.
    before they meet the rounded weights, so the rounding error averages out. A test with FP32
    queries bounds the kernel's own error at 1e-3 on outputs of order 1, the same size as the
    rounding of an FP16 output.
+5. **A band is one more narrow product.** The band's bytes are 8-bit codes at the start of
+   the row, so they reach the tensor cores as stored, like an 8-bit K tile, and add
+   `band_step_t * (q_band . code_t) + band_zero_t * sum(q_band)` to the score. Which query
+   elements meet the band is index arithmetic on the pairing convention, done once per
+   program. The 4-bit part gets a tile of its own width, and the four qparams of a row
+   come in one load; together those were worth 6-19% on GQA shapes.
 
 ### Results
 
@@ -305,6 +352,41 @@ Across all 24 points:
 Two passes agree within 0.4% at 32,768 tokens and above on Triton 3.9.0, and within 2% on
 Triton 3.0.0. The split rule was re-swept for coded caches on Triton 3.0.0 and was not
 changed; it is within 9% of the best count from 8,192 tokens up.
+
+### K and V in different formats
+
+Same card, Triton 3.9.0 with PyTorch 2.16.0. V is 4-bit except in the first column. Speedup
+is FP16 time divided by coded time.
+
+| Shape (Q / KV heads) | Sequences | Context | K 8-bit, V 8-bit | K 8-bit | K 4-bit, band 64 | K 4-bit, band 32 | K 4-bit |
+|---|---|---|---|---|---|---|---|
+| llama3-8b (32 / 8) | 8 | 32,768 | 1.16x | 1.32x | 1.25x | 1.23x | 1.45x |
+| llama3-8b (32 / 8) | 8 | 131,072 | 1.18x | 1.31x | 1.26x | 1.22x | 1.47x |
+| llama3-70b (64 / 8) | 8 | 131,072 | 1.18x | 1.30x | 1.26x | 1.22x | 1.46x |
+| llama2-7b (32 / 32) | 8 | 131,072 | 1.03x | 1.19x | 1.13x | 1.11x | 1.33x |
+| llama3-8b (32 / 8) | 1 | 131,072 | 0.93x | 1.03x | 0.88x | 0.81x | 1.01x |
+| llama2-7b (32 / 32) | 1 | 131,072 | 1.05x | 1.09x | 1.12x | 1.11x | 1.33x |
+| K + V memory vs FP16 | | | 1.94x less | 2.56x less | 2.98x less | 3.28x less | 3.76x less |
+| Perplexity vs floating point | | | 1.000-1.008x | 1.006-1.018x | 1.009-1.012x | 1.009-1.027x | 1.043x to broken |
+
+- **8-bit K with 4-bit V is the fastest safe format**: 1.19-1.32x with 8 sequences at
+  32,768 tokens and above, 1.03-1.09x with one.
+- **A banded K is 4-8% slower than that with 8 sequences** (1.11-1.26x of FP16), and
+  14-22% smaller.
+- **With one sequence on GQA shapes a banded K is slower than FP16**, 0.81-0.93x at 32,768
+  tokens and above. There each program is bound by its own instruction stream, and a banded
+  row is three products where an 8-bit row is one.
+- Without GQA (llama2-7b) a banded K with one sequence is 1.09-1.12x.
+- At 2,048 tokens with one sequence the call is launch-bound and every coded format is
+  slower than FP16, 0.78-0.99x.
+- **On Triton 3.0.0 a banded K is not faster than FP16.** With 8 sequences at 32,768 tokens
+  and above it is 0.97-1.02x with a band of 64 and 0.85-0.93x with a band of 32, where
+  8-bit K is 1.06-1.19x.
+
+Two passes on Triton 3.9.0 agree within 3% at 32,768 tokens and above, except one FP16
+point where the autotuner picked a config 26% slower in one pass. The plain formats are
+unchanged by this work: FP16, 8-bit and 4-bit take 0.663, 0.570 and 0.456 ms at llama3-8b
+with 8 sequences and 32,768 tokens, against 0.661, 0.569 and 0.456 before.
 
 ### Why it is not 4x faster
 
@@ -385,12 +467,15 @@ The FlashAttention column needs `pip install flash-attn`; without it the column 
 - **Coded caches are instruction-bound.** A 4-bit cache runs at about a third of its
   bandwidth bound. The gap is the byte gather for V described above.
 - **No FP8.** The 8-bit format is linear integer codes.
-- **4-bit K loses accuracy.** One range per token is too coarse for keys: see
-  [Accuracy on a model](#accuracy-on-a-model). A finer range (per group of elements, or a
-  fixed scale per element folded into the query) is not built.
-- **Accuracy is measured on two small models only**, by emulating the format in PyTorch at
-  contexts of 1,024 and 4,096 tokens. No Llama-3-class model, no context past 4,096 tokens,
-  no task metric.
+- **Plain 4-bit K loses accuracy**, and breaks some models. Use 8-bit K or a banded 4-bit
+  K: see [Accuracy on a model](#accuracy-on-a-model).
+- **A banded K is slower to read than 8-bit K**, and slower than FP16 with one sequence.
+  It buys memory, not speed.
+- **The band assumes a fully rotated head** with the standard frequencies, where the last
+  pairs turn slowest. A partly rotated head (gpt-neox-20b) cannot use it.
+- **Accuracy is measured on three models**, by emulating the format in PyTorch, with
+  perplexity on one dataset. The banded formats were measured at a 1,024-token context
+  only. No task metric, and no model larger than 8B.
 - **Writing a coded cache**: `rope_kv_append` writes this format directly, bit for bit
   what `quantize_kv` gives on an FP16 cache. See [rope.md](rope.md#writing-a-quantized-cache).
 - **Tuning noise with one sequence.** In one run the autotuner picked a config that took

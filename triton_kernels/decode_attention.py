@@ -22,6 +22,11 @@ The cache can also hold 8-bit or 4-bit codes with a scale and an offset per cach
 floating point: the query and the attention weights are split into 8-bit digits, and the
 matrix products run on integer tensor cores on the stored bytes.
 
+Plain 4-bit codes are too coarse for K: much of a key is a part that is the same for every
+token, and the largest of it sits in the elements the rotary embedding turns most slowly.
+A "banded" K cache keeps the 32 or 64 slowest elements at 8 bits with a range of their own
+and stores the others at 4 bits. See "Accuracy on a model" in docs/decode_attention.md.
+
 Performance characteristics:
 - Per KV head: 4 * G * L * D FLOPs against 4 * L * D bytes of FP16 K and V, so arithmetic
   intensity is G FLOPs/byte (4-8 for common GQA ratios). Memory-bound at every shape.
@@ -70,6 +75,12 @@ def default_num_splits(rows: int, max_len: int) -> int:
 # times smaller than the error of 4-bit codes themselves.
 _DIGIT_LEVELS = tl.constexpr(16383.0)
 
+# subhadipmitra@, 2026-12-30: elements a banded K row may keep at 8 bits. 32 is the 16
+# slowest rotary pairs: the fewest an 8-bit tensor-core product can contract, and enough
+# to stop 4-bit keys breaking a model (16 elements was not). 64 costs 16 more bytes per
+# row at head dim 128 and was needed for Llama-3.1-8B to match 8-bit keys.
+_BANDS = (32, 64)
+
 
 @triton.jit
 def _digits(x, unit):
@@ -92,6 +103,8 @@ def _load_nibbles(Cache, slot, stride_s, head_offset, t_mask, D: tl.constexpr, B
     offs_b = tl.arange(0, BLOCK_D // 2)
     packed = tl.load(Cache + slot[:, None] * stride_s + head_offset + offs_b[None, :],
                      mask=t_mask[:, None] & (offs_b[None, :] < D // 2), other=0)
+    # A banded cache is an int8 container; the masks below are written for unsigned bytes.
+    packed = packed.to(tl.uint8, bitcast=True)
     # subhadipmitra@, 2026-12-30: masks only, no shifts. In the A100 code Triton 3.0
     # generates, a shift is done one byte at a time, while an AND or XOR with a constant
     # covers four bytes per instruction: a masked product compiled to 118 instructions
@@ -135,7 +148,7 @@ def _load_qparams(QParams, slot, stride_s, head_offset, t_mask):
     # the number of rows are in the key because the best tile size depends on how long each
     # program's chunk is and how many programs run at once: tuned once per context length
     # only, a config chosen for one batch size ran up to 16% slow at another.
-    key=['L_BUCKET', 'NUM_SPLITS', 'ROWS_BUCKET', 'D', 'BLOCK_SIZE', 'K_BITS', 'V_BITS'],
+    key=['L_BUCKET', 'NUM_SPLITS', 'ROWS_BUCKET', 'D', 'BLOCK_SIZE', 'K_BITS', 'V_BITS', 'K_BAND'],
 )
 @triton.jit
 def _decode_split_kernel(
@@ -162,6 +175,9 @@ def _decode_split_kernel(
     BLOCK_G: tl.constexpr,
     K_BITS: tl.constexpr,       # 0 for a floating-point cache, or 8 or 4 for codes
     V_BITS: tl.constexpr,
+    K_BAND: tl.constexpr,       # 0, or the number of K elements kept at 8 bits in a 4-bit row
+    INTERLEAVED: tl.constexpr,  # rotary pairing; only decides which elements form the band
+    BLOCK_N: tl.constexpr,      # width of the 4-bit K tile, in bytes
     # subhadipmitra@, 2026-12-30: BLOCK_T stays last. It comes from the autotune config, and
     # Triton 3.0 builds the tuning key from the arguments the caller passed, by position:
     # an autotuned argument placed before a key argument shifts every key after it.
@@ -185,8 +201,7 @@ def _decode_split_kernel(
     g_mask = offs_g < G
     heads = j * G + offs_g
     q_ptr = Q + b * stride_qb + heads[:, None] * stride_qh
-    offs_b = tl.arange(0, BLOCK_D // 2)
-    b_mask = offs_b < D // 2
+    offs_b = tl.arange(0, BLOCK_N)
 
     # subhadipmitra@, 2026-12-30: a coded token is value = step * code + zero, with one step
     # and one zero per token, so both come out of the sum over the head dim:
@@ -202,14 +217,33 @@ def _decode_split_kernel(
         q_hi, q_lo, q_int = _digits(qf, q_unit[:, None])
         q_sum = tl.sum(q_int, axis=1).to(tl.float32)
     else:
-        qe = tl.load(q_ptr + 2 * offs_b[None, :], mask=g_mask[:, None] & b_mask[None, :], other=0.0).to(tl.float32)
-        qo = tl.load(q_ptr + 2 * offs_b[None, :] + 1, mask=g_mask[:, None] & b_mask[None, :], other=0.0).to(tl.float32)
+        # subhadipmitra@, 2026-12-30: a banded row holds its 4-bit elements in ascending
+        # order with the band taken out. With pairs (i, i + D / 2) the band is the end of
+        # each half, so the 4-bit elements skip over the first half's band; with pairs
+        # (2i, 2i + 1) the band is the end of the row and nothing is skipped.
+        offs_e = 2 * offs_b
+        if K_BAND > 0 and not INTERLEAVED:
+            offs_e += tl.where(offs_e >= D // 2 - K_BAND // 2, K_BAND // 2, 0)
+        e_mask = g_mask[:, None] & (offs_b[None, :] < (D - K_BAND) // 2)
+        qe = tl.load(q_ptr + offs_e[None, :], mask=e_mask, other=0.0).to(tl.float32)
+        qo = tl.load(q_ptr + offs_e[None, :] + 1, mask=e_mask, other=0.0).to(tl.float32)
         q_max = tl.maximum(tl.max(tl.abs(qe), axis=1), tl.max(tl.abs(qo), axis=1))
+        if K_BAND > 0:
+            offs_w = tl.arange(0, K_BAND)
+            if INTERLEAVED:
+                band = D - K_BAND + offs_w
+            else:
+                band = D // 2 - K_BAND // 2 + offs_w + tl.where(offs_w >= K_BAND // 2, D // 2 - K_BAND // 2, 0)
+            qw = tl.load(q_ptr + band[None, :], mask=g_mask[:, None], other=0.0).to(tl.float32)
+            q_max = tl.maximum(q_max, tl.max(tl.abs(qw), axis=1))
         q_unit = tl.maximum(q_max, 1e-30) / _DIGIT_LEVELS
         qe_hi, qe_lo, qe_int = _digits(qe, q_unit[:, None])
         qo_hi, qo_lo, qo_int = _digits(qo, q_unit[:, None])
         qo_sum = tl.sum(qo_int, axis=1).to(tl.float32)
         q_sum = tl.sum(qe_int, axis=1).to(tl.float32) + qo_sum
+        if K_BAND > 0:
+            qw_hi, qw_lo, qw_int = _digits(qw, q_unit[:, None])
+            qw_sum = tl.sum(qw_int, axis=1).to(tl.float32)
 
     # subhadipmitra@, 2026-12-30: clamp to what the block table can address. A too-large
     # seq_len would otherwise read past the table; checking on the host would cost a
@@ -247,7 +281,19 @@ def _decode_split_kernel(
             k = tl.load(K + slot[:, None] * stride_ks + j * stride_kh + offs_d[None, :], mask=kv_mask, other=0.0)
             qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
         else:
-            k_step, k_zero = _load_qparams(KQ, slot, stride_kqs, j * stride_kqh, t_mask)
+            if K_BAND > 0:
+                # subhadipmitra@, 2026-12-30: the four qparams of a banded row in one load.
+                # Pinned-config timings on A100 (Triton 3.9.0): 6% faster on GQA shapes than
+                # four scalar loads, 7% slower with 32 KV heads. Doing the same for the two
+                # qparams of the other formats made the 4-bit paths 7-14% slower, so those
+                # keep their scalar loads.
+                qp = tl.load(KQ + slot[:, None] * stride_kqs + j * stride_kqh + tl.arange(0, 4)[None, :],
+                             mask=t_mask[:, None], other=0.0).to(tl.float32)
+                steps, zeros = tl.split(tl.reshape(qp, (BLOCK_T, 2, 2)))
+                k_step, kw_step = tl.split(steps)
+                k_zero, kw_zero = tl.split(zeros)
+            else:
+                k_step, k_zero = _load_qparams(KQ, slot, stride_kqs, j * stride_kqh, t_mask)
             if K_BITS == 8:
                 k = tl.load(K + slot[:, None] * stride_ks + j * stride_kh + offs_d[None, :], mask=kv_mask, other=0)
                 # subhadipmitra@, 2026-12-30: an 8-bit K tile never enters a register. It
@@ -255,10 +301,20 @@ def _decode_split_kernel(
                 # cores, so a coded K stays close to its bandwidth bound.
                 q_code = _digits_dot_codes(q_hi, q_lo, tl.trans(k))
             else:
-                k_even, k_odd16 = _load_nibbles(K, slot, stride_ks, j * stride_kh, t_mask, D, BLOCK_D)
+                k_even, k_odd16 = _load_nibbles(K, slot, stride_ks, j * stride_kh + K_BAND, t_mask,
+                                                D - K_BAND, 2 * BLOCK_N)
                 q_code = (_digits_dot_codes(qe_hi, qe_lo, tl.trans(k_even))
                           + _digits_dot_codes(qo_hi, qo_lo, tl.trans(k_odd16)) * 0.0625 + 8.0 * qo_sum[:, None])
-            qk = q_unit[:, None] * (q_code * k_step[None, :] + q_sum[:, None] * k_zero[None, :])
+            qk = q_code * k_step[None, :] + q_sum[:, None] * k_zero[None, :]
+            if K_BAND > 0:
+                # subhadipmitra@, 2026-12-30: the band is a second, narrow product with its
+                # own step and zero. Its bytes are the first of the row and are 8-bit
+                # codes, so like an 8-bit K tile they go to the tensor cores as stored.
+                kw = tl.load(K + slot[:, None] * stride_ks + j * stride_kh + offs_w[None, :],
+                             mask=t_mask[:, None], other=0)
+                qk += (_digits_dot_codes(qw_hi, qw_lo, tl.trans(kw)) * kw_step[None, :]
+                       + qw_sum[:, None] * kw_zero[None, :])
+            qk = q_unit[:, None] * qk
         qk = tl.where(t_mask[None, :], qk * scale, _NEG)
 
         # Online softmax: rescale what has been accumulated whenever the running max grows.
@@ -367,7 +423,21 @@ def _decode_reduce_kernel(
              out.to(Out.dtype.element_ty), mask=(offs_g[:, None] < G) & (offs_d[None, :] < D))
 
 
-def quantize_kv(cache: torch.Tensor, bits: int = 4) -> Tuple[torch.Tensor, torch.Tensor]:
+def _band_elements(D: int, band: int, interleaved: bool) -> Tuple[list, list]:
+    """Elements of a banded K row kept at 8 bits (the slowest rotary pairs), and the others."""
+    if band not in _BANDS or D < 2 * band or D % 4:
+        raise ValueError(f"band must be 32 or 64, with a head dim at least twice as wide and a multiple of 4; "
+                         f"got band {band} and head dim {D}")
+    # Pair i turns by base ** (-2 * i / D) radians per token, so the last pairs are the slowest.
+    if interleaved:
+        wide = list(range(D - band, D))
+    else:
+        wide = list(range(D // 2 - band // 2, D // 2)) + list(range(D - band // 2, D))
+    return wide, sorted(set(range(D)) - set(wide))
+
+
+def quantize_kv(cache: torch.Tensor, bits: int = 4, band: int = 0,
+                interleaved: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantize a K or V cache to 8-bit or 4-bit codes, with a scale and offset per token.
 
@@ -380,20 +450,42 @@ def quantize_kv(cache: torch.Tensor, bits: int = 4) -> Tuple[torch.Tensor, torch
         Floating-point tensor of shape (..., D), usually (num_blocks, block_size, kv_heads, D).
     bits : int
         8 or 4. D must be even for 4 bits.
+    band : int
+        0, 32 or 64. For a 4-bit K cache: keep that many of the elements the rotary
+        embedding turns most slowly (the last pairs) at 8 bits, with a range of their own.
+        Use it for K: plain 4-bit keys lose accuracy on every model measured, and break
+        some. The head dim must be at least twice the band.
+    interleaved : bool
+        Pairing convention of the rotary embedding, as given to `rope_kv_append`: pairs
+        (2i, 2i + 1) if True, (i, i + D / 2) if False. Only used with `band`.
 
     Returns
     -------
     codes : torch.Tensor
         For 8 bits, an int8 tensor of shape (..., D) with codes from -128 to 127. For 4
         bits, a uint8 tensor of shape (..., D // 2) with codes from 0 to 15: element 2i is
-        the low nibble of byte i and element 2i + 1 the high nibble.
+        the low nibble of byte i and element 2i + 1 the high nibble. With `band`, an int8
+        tensor of shape (..., band + (D - band) // 2): the 8-bit codes of the band elements
+        in ascending order, then the other elements in ascending order as packed 4-bit codes.
     qparams : torch.Tensor
-        Tensor of shape (..., 2) holding (step, zero), in the dtype of `cache`.
+        Tensor of shape (..., 2) holding (step, zero), in the dtype of `cache`. With
+        `band`, (..., 4): (step, zero) of the 4-bit elements, then of the band.
     """
     if bits not in (4, 8) or not cache.is_floating_point():
         raise ValueError(f"expected a floating-point cache and bits of 4 or 8, got {cache.dtype} and {bits}")
     if bits == 4 and cache.shape[-1] % 2:
         raise ValueError(f"a 4-bit cache needs an even head dim, got {cache.shape[-1]}")
+    if band:
+        if bits != 4:
+            raise ValueError("a band is part of a 4-bit format")
+        wide, rest = _band_elements(cache.shape[-1], band, interleaved)
+        wide_codes, wide_qparams = quantize_kv(cache[..., wide], 8)
+        rest_codes, rest_qparams = quantize_kv(cache[..., rest], 4)
+        # subhadipmitra@, 2026-12-30: one int8 container for both parts, so the band's bytes
+        # reach the signed tensor-core product as stored. The packed 4-bit bytes are kept
+        # bit for bit; the kernel masks the nibbles out of them whatever their sign.
+        return (torch.cat([wide_codes, rest_codes.view(torch.int8)], dim=-1).contiguous(),
+                torch.cat([rest_qparams, wide_qparams], dim=-1).contiguous())
     # subhadipmitra@, 2026-12-30: 8-bit codes are signed because the kernel hands the stored
     # bytes to a signed 8-bit tensor-core product as they are. 4-bit codes are masked out
     # of their byte anyway, so they stay unsigned.
@@ -417,26 +509,33 @@ def quantize_kv(cache: torch.Tensor, bits: int = 4) -> Tuple[torch.Tensor, torch
     return (codes[..., 0::2] | (codes[..., 1::2] << 4)).contiguous(), qparams
 
 
-def _cache_bits(cache: torch.Tensor, qparams: Optional[torch.Tensor], D: int, name: str) -> int:
-    """Format of one cache: 0 for floating point, or the code width; raises on a bad layout."""
+def _cache_bits(cache: torch.Tensor, qparams: Optional[torch.Tensor], D: int, name: str) -> Tuple[int, int]:
+    """Format of one cache: (0, 0) for floating point, else (code width, band); raises on a bad layout."""
     if cache.is_floating_point():
         if qparams is not None:
             raise ValueError(f"{name}_qparams was given, but {name}_cache is floating point")
         if cache.shape[-1] != D:
             raise ValueError(f"{name}_cache has head dim {cache.shape[-1]}, q has {D}")
-        return 0
+        return 0, 0
+    band = 0
     if cache.dtype == torch.int8 and cache.shape[-1] == D:
         bits = 8
     elif cache.dtype == torch.uint8 and 2 * cache.shape[-1] == D:
         bits = 4
+    # A banded row is band + (D - band) / 2 bytes, so its width gives the band.
+    elif (name == "k" and cache.dtype == torch.int8 and D % 4 == 0
+            and 2 * cache.shape[-1] - D in _BANDS and D >= 2 * (2 * cache.shape[-1] - D)):
+        bits, band = 4, 2 * cache.shape[-1] - D
     else:
-        raise ValueError(f"{name}_cache must be floating point, int8 codes of head dim {D}, or uint8 "
-                         f"4-bit codes of {D // 2} bytes; got {cache.dtype} with last dim {cache.shape[-1]}")
-    if (qparams is None or not qparams.is_floating_point() or qparams.shape != cache.shape[:3] + (2,)
+        raise ValueError(f"{name}_cache must be floating point, int8 codes of head dim {D}, uint8 4-bit codes "
+                         f"of {D // 2} bytes, or (K only) a banded int8 cache from quantize_kv(..., band=32 or "
+                         f"64); got {cache.dtype} with last dim {cache.shape[-1]}")
+    width = 4 if band else 2
+    if (qparams is None or not qparams.is_floating_point() or qparams.shape != cache.shape[:3] + (width,)
             or not qparams.is_contiguous()):
         raise ValueError(f"{name}_qparams must be a contiguous floating-point tensor of shape "
-                         f"{tuple(cache.shape[:3]) + (2,)}, as returned by quantize_kv")
-    return bits
+                         f"{tuple(cache.shape[:3]) + (width,)}, as returned by quantize_kv")
+    return bits, band
 
 
 def decode_attention(
@@ -450,6 +549,7 @@ def decode_attention(
     num_splits: Optional[int] = None,
     k_qparams: Optional[torch.Tensor] = None,
     v_qparams: Optional[torch.Tensor] = None,
+    interleaved: bool = False,
 ) -> torch.Tensor:
     """
     Decode attention: one query per sequence over that sequence's paged KV cache.
@@ -464,7 +564,8 @@ def decode_attention(
         h // (q_heads // kv_heads). A contiguous cache is the same layout with consecutive
         block ids in the table. Either cache may instead hold codes from `quantize_kv`:
         int8 with last dim D for 8 bits, uint8 with last dim D // 2 for 4 bits. K and V
-        need not use the same format.
+        need not use the same format. K may also be a banded 4-bit cache: int8 with last
+        dim band + (D - band) // 2, from `quantize_kv(..., band=32)` or `band=64`.
     block_table : torch.Tensor
         Integer tensor (B, max_blocks): physical block of each logical block. Tokens in a
         block id outside [0, num_blocks) are skipped.
@@ -480,7 +581,12 @@ def decode_attention(
         Chunks the context is split into. Defaults to a heuristic.
     k_qparams, v_qparams : torch.Tensor, optional
         Scale and offset per cached token, shape (num_blocks, block_size, kv_heads, 2), as
-        returned by `quantize_kv`. Required for a cache of codes, and only then.
+        returned by `quantize_kv`. Required for a cache of codes, and only then. A banded
+        K cache has 4 values per token.
+    interleaved : bool
+        Pairing convention of the rotary embedding that produced K, as given to
+        `rope_kv_append` and `quantize_kv`. It only says which query elements meet the
+        band of a banded K cache, and is ignored for every other format.
 
     Returns
     -------
@@ -494,8 +600,8 @@ def decode_attention(
     num_blocks, block_size, num_hk, _ = k_cache.shape
     if num_hk == 0 or num_hq % num_hk != 0:
         raise ValueError(f"q_heads ({num_hq}) must be a multiple of kv_heads ({num_hk})")
-    k_bits = _cache_bits(k_cache, k_qparams, D, "k")
-    v_bits = _cache_bits(v_cache, v_qparams, D, "v")
+    k_bits, k_band = _cache_bits(k_cache, k_qparams, D, "k")
+    v_bits, _ = _cache_bits(v_cache, v_qparams, D, "v")
     if block_table.dim() != 2 or block_table.shape[0] != B or block_table.is_floating_point():
         raise ValueError(f"block_table must be an integer tensor of shape ({B}, max_blocks)")
     if seq_lens.shape != (B,) or seq_lens.is_floating_point():
@@ -535,6 +641,10 @@ def decode_attention(
         block_d = max(block_d, 64)
     elif k_bits == 8 or v_bits == 8:
         block_d = max(block_d, 32)
+    # subhadipmitra@, 2026-12-30: the 4-bit part of a banded K row is narrower than half the
+    # head dim, so it gets a tile of its own width. At head dim 128 a band of 64 leaves 32
+    # bytes, and reading them through a 64-wide masked tile was 15-19% slower on A100.
+    block_n = max(32, triton.next_power_of_2((D - k_band) // 2)) if k_band else block_d // 2
     p_acc = torch.empty((rows * num_splits, _BLOCK_G, block_d), device=q.device, dtype=torch.float32)
     p_max = torch.empty((rows * num_splits, _BLOCK_G), device=q.device, dtype=torch.float32)
     p_sum = torch.empty_like(p_max)
@@ -554,7 +664,8 @@ def decode_attention(
         block_table.stride(0),
         triton.next_power_of_2(max_len), triton.next_power_of_2(rows),
         BLOCK_SIZE=block_size, D=D, BLOCK_D=block_d, BLOCK_G=_BLOCK_G,
-        K_BITS=k_bits, V_BITS=v_bits,
+        K_BITS=k_bits, V_BITS=v_bits, K_BAND=k_band, INTERLEAVED=bool(interleaved) and k_band > 0,
+        BLOCK_N=block_n,
     )
     _decode_reduce_kernel[(rows,)](
         p_acc, p_max, p_sum, out,

@@ -117,6 +117,37 @@ Getting there took three decisions:
    its own tile, so a rotary dim must be a multiple of 4 for the halves to fill whole
    bytes. With interleaved pairing a rotation pair is exactly one byte.
 
+### Banded keys
+
+Plain 4-bit keys lose accuracy on a model, and break some: see
+[decode_attention.md](decode_attention.md#accuracy-on-a-model). A banded K cache keeps the
+32 or 64 elements that turn most slowly (the last 16 or 32 rotary pairs) at 8 bits with a
+range of their own, and `rope_kv_append` writes it directly:
+
+```python
+band = 32
+k_cache = torch.zeros(num_slots, kv_heads, band + (D - band) // 2, device="cuda", dtype=torch.int8)
+k_qparams = torch.zeros(num_slots, kv_heads, 4, device="cuda", dtype=torch.float16)
+
+q_rot = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=positions,
+                       k_qparams=k_qparams, v_qparams=v_qparams)
+```
+
+The kernel recognises the format by the row width, and the four qparams are the step and
+zero of the 4-bit elements, then of the band. The band's codes come first in the row. With
+pairs `(i, i + D / 2)` the band is the end of each half; with pairs `(2i, 2i + 1)` it is
+the end of the row. `decode_attention` takes the same `interleaved` flag to read it.
+
+- **Same bytes as `quantize_kv(..., band=band)` on an FP16 cache.** On A100, on both Triton
+  versions: zero differing bytes and zero differing qparams in 8 comparisons of up to 15
+  million bytes each (both pairings, both band widths, head dims 64, 96 and 128).
+- **It costs what the FP16 append costs** from 4,096 tokens up: 0.99-1.06x on the Llama
+  shapes (A100, Triton 3.9.0), the same as the other coded formats. Below that the call is
+  launch-bound and a banded append takes 32-38 microseconds against 20-25.
+- **It needs the rotary dim to be the whole head dim**, and a head dim of at least twice
+  the band. The band is defined by rotation speed, and elements past the rotary dim do not
+  rotate at all.
+
 ### Cost of quantizing on append
 
 A100-SXM4-80GB, Triton 3.0.0 with PyTorch 2.4.1, random slots. Ratios are FP16 append time
@@ -273,6 +304,7 @@ python benchmarks/roofline/rope_roofline.py --output docs/figures/rope_roofline.
 - **vLLM**: no comparison yet with its rotary + append path.
 - **Quantized append on partial-rotary shapes**: about half the speed of the FP16 append
   when the unrotated tail is not a power of two wide, as on gpt-neox-20b.
-- **Accuracy of the quantized cache**: 4-bit V and 8-bit K cost 1-2% perplexity on the two
-  small models measured; 4-bit K costs much more. See
+- **Accuracy of the quantized cache**: 4-bit V with 8-bit K, or with a banded 4-bit K, costs
+  1-3% perplexity on the three models measured. Plain 4-bit K costs much more. See
   [decode_attention.md](decode_attention.md#accuracy-on-a-model).
+- **Banded keys on a partly rotated head** (gpt-neox-20b) are not supported.

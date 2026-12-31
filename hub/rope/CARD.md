@@ -65,7 +65,11 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
   (gpt-neox-20b), the 4-bit append runs at about half the speed of the FP16 one.
 - Half-split pairing needs a rotary dim that is a multiple of 4 for a 4-bit K cache.
 - The 8-bit format is linear integer codes, not FP8.
-- Prefer 8-bit K with 4-bit V. 4-bit K costs accuracy: see the
+- **Do not use plain 4-bit codes for K.** They cost accuracy and break some models. Use
+  8-bit K, or a banded 4-bit K: an `int8` cache with last dim `band + (D - band) // 2` for a
+  band of 32 or 64, and qparams with a last dim of 4. The band keeps that many of the
+  slowest-rotating key elements at 8 bits. It needs the rotary dim to be the whole head dim.
+  Writing it costs the same as the FP16 append from 4,096 tokens up. See the
   [decode-attention card](https://huggingface.co/kernels/bassrehab/decode-attention).
 
 ## Public API
@@ -98,8 +102,8 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100 (88/88) on Triton 3.0.0
+**Version 1.** Load with `version=1`. Correctness validated on A100 (117/117) on Triton 3.0.0
 and on Triton 3.9.0, including more
 than 65,535 tokens and tensors past 2^31 elements. The quantized append adds two optional
-arguments; existing calls are unchanged. Source, roofline analysis, and writeup:
+arguments, and the banded K format none; existing calls are unchanged. Source, roofline analysis, and writeup:
 <https://github.com/bassrehab/triton-kernels>.

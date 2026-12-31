@@ -13,10 +13,12 @@ favour:
 A cache of 8-bit or 4-bit codes is timed with `--kv-bits`. The PyTorch baselines then get
 the dequantized values in FP16, so every variant computes the same attention and only the
 storage differs. `--compare-formats` times the kernel on all three formats side by side.
+`--compare-mixes` does the same for K and V in different formats, including a banded 4-bit K.
 
     python benchmarks/bench_decode_attention.py
     python benchmarks/bench_decode_attention.py --kv-bits 4
     python benchmarks/bench_decode_attention.py --compare-formats
+    python benchmarks/bench_decode_attention.py --compare-mixes
     python benchmarks/bench_decode_attention.py --sweep-splits --shapes llama3-8b
 """
 import argparse
@@ -166,6 +168,48 @@ def bench_case(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattere
     return out
 
 
+# (label, K bits, K band, V bits). The band is the number of K elements kept at 8 bits.
+MIXES = [
+    ("FP16", 0, 0, 0),
+    ("K8 V8", 8, 0, 8),
+    ("K8 V4", 8, 0, 4),
+    ("K4b64 V4", 4, 64, 4),
+    ("K4b32 V4", 4, 32, 4),
+    ("K4 V4", 4, 0, 4),
+]
+
+
+def row_bytes(D: int, bits: int, band: int = 0) -> int:
+    """Bytes one cached token of one KV head takes in a format, with its step and offset."""
+    if bits == 0:
+        return 2 * D
+    return band + (D - band) * bits // 8 + QPARAM_BYTES * (2 if band else 1)
+
+
+def bench_mixes(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattered",
+                dev: str = "cuda") -> Dict[str, Tuple[float, int]]:
+    """Time the kernel with K and V in different formats. (milliseconds, K + V bytes per token and head) by label."""
+    q, k_cache, v_cache, table, lens = make_case(B, HQ, HK, D, L, layout, dev)
+
+    def coded(cache: torch.Tensor, bits: int, band: int = 0):
+        if bits == 0:
+            return cache, None
+        parts = [quantize_kv(cache[i:i + 8192], bits, band=band) for i in range(0, cache.shape[0], 8192)]
+        return torch.cat([c for c, _ in parts]), torch.cat([qp for _, qp in parts])
+
+    out: Dict[str, Tuple[float, int]] = {}
+    for label, k_bits, k_band, v_bits in MIXES:
+        if k_band and D < 2 * k_band:
+            continue
+        kc, kq = coded(k_cache, k_bits, k_band)
+        vc, vq = coded(v_cache, v_bits)
+        ms = triton.testing.do_bench(
+            lambda: decode_attention(q, kc, vc, table, lens, max_seq_len=L, k_qparams=kq, v_qparams=vq))
+        out[label] = (ms, row_bytes(D, k_bits, k_band) + row_bytes(D, v_bits))
+        del kc, kq, vc, vq
+    return out
+
+
 def bench_formats(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattered",
                   dev: str = "cuda") -> Dict[int, float]:
     """Time the kernel on the same data stored as FP16, 8-bit and 4-bit. Milliseconds keyed by bits."""
@@ -195,6 +239,8 @@ def main() -> None:
     ap.add_argument("--kv-bits", type=int, default=0, choices=[0, 8, 4],
                     help="store K and V as codes of this width (0 = FP16)")
     ap.add_argument("--compare-formats", action="store_true", help="time the kernel on FP16, 8-bit and 4-bit caches")
+    ap.add_argument("--compare-mixes", action="store_true",
+                    help="time the kernel with K and V in different formats, including a banded 4-bit K")
     args = ap.parse_args()
     bits = args.kv_bits
     contexts = [int(x) for x in args.contexts.split(",")]
@@ -202,8 +248,9 @@ def main() -> None:
 
     specs = get_gpu_specs()
     peak, ceiling = specs.memory_bandwidth_gb_s, copy_bandwidth()
-    kv_name = "FP16, 8-bit and 4-bit" if args.compare_formats else FORMAT_NAMES[bits]
-    print(f"{specs.name}  |  triton {triton.__version__}  |  {kv_name} KV, FP16 queries  |  "
+    kv_name = ("K and V in mixed formats" if args.compare_mixes else
+               ("FP16, 8-bit and 4-bit" if args.compare_formats else FORMAT_NAMES[bits]) + " KV")
+    print(f"{specs.name}  |  triton {triton.__version__}  |  {kv_name}, FP16 queries  |  "
           f"block_size {BLOCK_SIZE}  |  {args.layout} pages")
     print(f"peak {peak:.0f} GB/s, plain copy reaches {ceiling:.0f} GB/s ({100 * ceiling / peak:.0f}%)"
           f"  |  flash-attn {'available' if flash_attn_func else 'not installed'}")
@@ -213,6 +260,19 @@ def main() -> None:
         for B in batches:
             rows = B * HK * triton.cdiv(HQ // HK, _BLOCK_G)
             print(f"\n{name}  (q_heads={HQ}, kv_heads={HK}, head_dim={D})  batch={B}")
+            if args.compare_mixes:
+                labels = [m[0] for m in MIXES if not (m[2] and D < 2 * m[2])]
+                print(f"  {'L':>7} | " + " ".join(f"{label:>9}" for label in labels) + "  (ms)  | "
+                      + " ".join(f"{label:>9}" for label in labels[1:]) + "  (vs FP16)")
+                res = {}
+                for L in contexts:
+                    res = bench_mixes(B, HQ, HK, D, L, args.layout)
+                    print(f"  {L:>7} | " + " ".join(f"{res[label][0]:>9.4f}" for label in labels) + "        | "
+                          + " ".join(f"{res['FP16'][0] / res[label][0]:>8.2f}x" for label in labels[1:]))
+                print("  K + V bytes per token and KV head: "
+                      + ", ".join(f"{label} {res[label][1]} ({res['FP16'][1] / res[label][1]:.2f}x less)"
+                                  for label in labels))
+                continue
             if args.compare_formats:
                 print(f"  {'L':>7} | {'FP16 ms':>8} {'8-bit ms':>9} {'4-bit ms':>9} | {'8-bit':>6} {'4-bit':>6} | "
                       f"{'GB/s FP16':>9} {'8-bit':>6} {'4-bit':>6} | {'%copy FP16':>10} {'8-bit':>6} {'4-bit':>6}")
@@ -248,7 +308,10 @@ def main() -> None:
                 print(f"  {L:>7} | {ms['ours']:>9.4f} {default_num_splits(rows, L):>4} | {ratio('torch_matmul'):>9} "
                       f"{ratio('torch_sdpa'):>8} {ratio('torch_paged'):>9} {ratio('flash_attn'):>9} | "
                       f"{bw:>6.0f} {100 * bw / peak:>5.0f}% {100 * bw / ceiling:>5.0f}%")
-    if args.compare_formats:
+    if args.compare_mixes:
+        print("\nSpeedups are FP16 time / coded time, same kernel. K4b32 and K4b64 are 4-bit keys with the 32 or "
+              "64 slowest-rotating elements kept at 8 bits.")
+    elif args.compare_formats:
         print("\nSpeedups are FP16 time / coded time, same kernel. GB/s counts the bytes each format reads, "
               "including 4 bytes of step and offset per cached token.")
     elif not args.sweep_splits:
