@@ -194,12 +194,12 @@ Details: <https://github.com/bassrehab/triton-kernels/blob/main/docs/decode_atte
 | Backend | Status |
 |---------|--------|
 | NVIDIA A100 (SM80) | Correctness + benchmarks |
-| NVIDIA H100 (SM90) | Compiles; not benchmarked |
+| NVIDIA H100 (SM90) | Correctness + benchmarks |
 | AMD MI300X (ROCm via Triton) | Compiles; pending correctness validation |
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100: 176/176 tests on
-Triton 3.9.0, and 128 on Triton 3.0.0, where the other 48 need `v_tokens_last`. That includes
+**Version 1.** Load with `version=1`. Correctness validated on A100 and H100: 176/176 tests on
+Triton 3.9.0, and 128 on Triton 3.0.0 (A100 only), where the other 48 need `v_tokens_last`. That includes
 BF16, a 100,000-token context and a cache past 2^31 elements. `v_tokens_last` is a new optional
 argument; existing calls are unchanged. Source, roofline analysis, and writeup: <https://github.com/bassrehab/triton-kernels>.

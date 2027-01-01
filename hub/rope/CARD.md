@@ -113,13 +113,13 @@ q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=po
 | Backend | Status |
 |---------|--------|
 | NVIDIA A100 (SM80) | Correctness + benchmarks |
-| NVIDIA H100 (SM90) | Compiles; not benchmarked |
+| NVIDIA H100 (SM90) | Correctness validated; not benchmarked |
 | AMD MI300X (ROCm via Triton) | Compiles; pending correctness validation |
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100: 126/126 tests on
-Triton 3.9.0, and 124 on Triton 3.0.0, where the other 2 need a reader that Triton 3.3 brings.
+**Version 1.** Load with `version=1`. Correctness validated on A100 and H100: 126/126 tests on
+Triton 3.9.0, and 124 on Triton 3.0.0 (A100 only), where the other 2 need a reader that Triton 3.3 brings.
 That includes more than 65,535 tokens and tensors past 2^31 elements. The quantized append
 adds three optional arguments; existing calls are unchanged. Source, roofline analysis, and writeup:
 <https://github.com/bassrehab/triton-kernels>.

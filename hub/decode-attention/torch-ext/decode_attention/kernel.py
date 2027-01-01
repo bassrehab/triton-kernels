@@ -722,6 +722,9 @@ def decode_attention(
     p_max = torch.empty((rows * num_splits, _BLOCK_G), device=q.device, dtype=torch.float32)
     p_sum = torch.empty_like(p_max)
 
+    # subhadipmitra@, 2027-01-01: ask for FP fusion instead of taking the default, which Triton
+    # 3.10 turns off. With it off, 8-bit K and 4-bit V tokens last was about 4% slower on A100.
+    # Every Triton from 3.0 takes this option, on NVIDIA and AMD.
     _decode_split_kernel[(rows * num_splits,)](
         q, k_cache, v_cache, k_qparams, v_qparams, block_table, seq_lens,
         p_acc, p_max, p_sum,
@@ -740,6 +743,7 @@ def decode_attention(
         BLOCK_SIZE=block_size, D=D, BLOCK_D=block_d, BLOCK_G=_BLOCK_G,
         K_BITS=k_bits, V_BITS=v_bits, K_BAND=k_band, INTERLEAVED=bool(interleaved) and k_band > 0,
         BLOCK_N=block_n, V_TLAST=bool(v_tokens_last),
+        enable_fp_fusion=True,
     )
     _decode_reduce_kernel[(rows,)](
         p_acc, p_max, p_sum, out,
@@ -747,5 +751,6 @@ def decode_attention(
         out.stride(0), out.stride(1),
         triton.next_power_of_2(num_splits),
         D=D, BLOCK_D=block_d, BLOCK_G=_BLOCK_G,
+        enable_fp_fusion=True,
     )
     return out
