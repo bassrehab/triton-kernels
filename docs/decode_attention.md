@@ -514,7 +514,7 @@ its own. "Gain" is FlashInfer's call time over ours for 8-bit K with 4-bit V tok
 | H100 | 1 | 131,072 | 0.201 ms | 0.204 ms | 0.205-0.206 ms | 0.175 ms | 1.15x |
 | H100 | 8 | 8,192 | 0.111 ms | 0.114 ms | 0.127 ms | 0.091 ms | 1.22-1.23x |
 | H100 | 8 | 32,768 | 0.376 ms | 0.379 ms | 0.392-0.393 ms | 0.228-0.230 ms | 1.64-1.65x |
-| H100 | 8 | 131,072 | 1.43 ms | 1.43 ms | 1.45 ms | 0.77-0.78 ms | 1.84x |
+| H100 | 8 | 131,072 | 1.43 ms | 1.43 ms | 1.45 ms | 0.77 ms | 1.84x |
 
 - **In FP16 FlashInfer is faster at every point**: by 2-5% with 8 sequences at 32,768 tokens and
   above, by 2-19% with one sequence there, and by 1.5-3.4x with one sequence at 8,192 tokens.
@@ -899,8 +899,10 @@ needs no GPU and is how the harness itself was checked.
   one card and one compiler version. On H100 the default split count costs 25% at one of the 8
   points swept, and up to 5% at the others.
 - **AMD MI300X**: the kernels compile for it, but have not run on the hardware.
-- **Triton 3.10** will turn FP fusion off by default. With fusion off on Triton 3.9.0 every test
-  passes and 8-bit K with 4-bit V tokens last is about 4% slower per call (A100, 8 sequences, 32,768
-  tokens and above).
+- **Triton 3.10** will turn FP fusion off by default, so both kernels ask for it. Without that,
+  8-bit K with 4-bit V tokens last is about 4% slower per call (A100, 8 sequences, 32,768 tokens and
+  above). On Triton 3.9.0 with the default turned off, the kernels compile to the same code as with
+  it on, and every test passes. A band with V tokens last is the exception: fusion makes it 4-13%
+  slower at those sizes, as it always has here. Triton 3.10 itself is not out yet and was not tested.
 - **Multiple GPUs**: not tested with tensors on a GPU other than the current device.
 - **`max_seq_len`**: without it the call reads `seq_lens.max()`, which forces a device sync.

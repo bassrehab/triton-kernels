@@ -513,6 +513,9 @@ def rope(
     def grid(meta):
         return (T * triton.cdiv(num_hq, meta['BLOCK_H']),)
 
+    # subhadipmitra@, 2027-01-01: FP fusion is asked for, here and in the append below, because
+    # Triton 3.10 turns the default off. Speed is the same either way, but the last bit of a
+    # rotated value is not, and this keeps the one these kernels were tested with.
     _rope_kernel[grid](
         q, k, q_out, k_out, cos, sin,
         num_hq, num_hk,
@@ -523,6 +526,7 @@ def rope(
         cos.stride(0), sin.stride(0),
         triton.next_power_of_2(T),
         D=D, R=R, HALF=HALF, TAIL=TAIL, INTERLEAVED=interleaved,
+        enable_fp_fusion=True,
     )
     return q_out, k_out
 
@@ -698,6 +702,7 @@ def rope_kv_append(
         HALF=HALF, TAIL=TAIL, INTERLEAVED=interleaved,
         K_BITS=k_bits, V_BITS=v_bits, K_BAND=k_band,
         V_BLOCK=v_cache.shape[-1] if v_tokens_last else 0,
+        enable_fp_fusion=True,
     )
     return q_out
 
