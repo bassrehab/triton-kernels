@@ -22,8 +22,10 @@ storage differs. `--compare-formats` times the kernel on all three formats side 
     python benchmarks/bench_decode_attention.py --compare-mixes
     python benchmarks/bench_decode_attention.py --compare-layouts
     python benchmarks/bench_decode_attention.py --sweep-splits --shapes llama3-8b
+    python benchmarks/bench_decode_attention.py --sweep-splits --k8v4-last --out sweep.json
 """
 import argparse
+import json
 from typing import Callable, Dict, Optional, Tuple
 
 import torch
@@ -240,6 +242,16 @@ def bench_layouts(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scatt
     return out
 
 
+def bench_splits(B: int, HQ: int, HK: int, D: int, L: int, counts, layout: str = "scattered") -> Dict[int, float]:
+    """Milliseconds by split count for 8-bit K with 4-bit V stored tokens last."""
+    q, k, v, table, lens = make_case(B, HQ, HK, D, L, layout)
+    (kc, kq, _), (vc, vq, _) = quantize_cache(k, 8), quantize_cache(v, 4)
+    vc = vc.permute(0, 2, 3, 1).contiguous()
+    return {c: triton.testing.do_bench(lambda: decode_attention(
+        q, kc, vc, table, lens, max_seq_len=L, num_splits=c, k_qparams=kq, v_qparams=vq, v_tokens_last=True))
+        for c in counts if c <= triton.cdiv(L, 64)}
+
+
 def bench_formats(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattered",
                   dev: str = "cuda") -> Dict[int, float]:
     """Time the kernel on the same data stored as FP16, 8-bit and 4-bit. Milliseconds keyed by bits."""
@@ -266,6 +278,9 @@ def main() -> None:
     ap.add_argument("--batches", default="1,8")
     ap.add_argument("--layout", default="scattered", choices=["scattered", "sequential"])
     ap.add_argument("--sweep-splits", action="store_true", help="time the kernel at each split count")
+    ap.add_argument("--k8v4-last", action="store_true",
+                    help="with --sweep-splits: 8-bit K and 4-bit V stored tokens last")
+    ap.add_argument("--out", default="", help="with --sweep-splits: also write the times as JSON")
     ap.add_argument("--kv-bits", type=int, default=0, choices=[0, 8, 4],
                     help="store K and V as codes of this width (0 = FP16)")
     ap.add_argument("--compare-formats", action="store_true", help="time the kernel on FP16, 8-bit and 4-bit caches")
@@ -287,6 +302,7 @@ def main() -> None:
     print(f"peak {peak:.0f} GB/s, plain copy reaches {ceiling:.0f} GB/s ({100 * ceiling / peak:.0f}%)"
           f"  |  flash-attn {'available' if flash_attn_func else 'not installed'}")
 
+    sweep = []
     for name in args.shapes:
         HQ, HK, D = SHAPES[name]
         for B in batches:
@@ -330,8 +346,14 @@ def main() -> None:
                 counts = [1, 2, 4, 8, 16, 32, 64, 128, 256]
                 print(f"  {'L':>7} | " + " ".join(f"{'S=' + str(c):>8}" for c in counts) + " | default  best")
                 for L in contexts:
-                    ms = [bench_case(B, HQ, HK, D, L, args.layout, num_splits=c, baselines=False, bits=bits)["ours"]
-                          if c <= triton.cdiv(L, 64) else float("nan") for c in counts]
+                    if args.k8v4_last:
+                        by_count = bench_splits(B, HQ, HK, D, L, counts, args.layout)
+                        ms = [by_count.get(c, float("nan")) for c in counts]
+                    else:
+                        ms = [bench_case(B, HQ, HK, D, L, args.layout, num_splits=c, baselines=False, bits=bits)["ours"]
+                              if c <= triton.cdiv(L, 64) else float("nan") for c in counts]
+                    sweep.append(dict(shape=name, batch=B, context=L, default=default_num_splits(rows, L),
+                                      ms={c: m for c, m in zip(counts, ms) if m == m}))
                     best = min((m, c) for m, c in zip(ms, counts) if m == m)[1]
                     print(f"  {L:>7} | " + " ".join(f"{m:>8.4f}" for m in ms)
                           + f" | S={default_num_splits(rows, L):<5d} S={best}")
@@ -350,6 +372,11 @@ def main() -> None:
                 print(f"  {L:>7} | {ms['ours']:>9.4f} {default_num_splits(rows, L):>4} | {ratio('torch_matmul'):>9} "
                       f"{ratio('torch_sdpa'):>8} {ratio('torch_paged'):>9} {ratio('flash_attn'):>9} | "
                       f"{bw:>6.0f} {100 * bw / peak:>5.0f}% {100 * bw / ceiling:>5.0f}%")
+    if args.out:
+        fmt = "k8v4 tokens last" if args.k8v4_last else FORMAT_NAMES[bits]
+        with open(args.out, "w") as f:
+            json.dump(dict(gpu=specs.name, triton=triton.__version__, torch=torch.__version__, format=fmt,
+                           sweep=sweep), f, indent=1)
     if args.compare_layouts:
         print("\nMilliseconds with V codes in the usual layout, with v_tokens_last, and the ratio of the two.")
     elif args.compare_mixes:

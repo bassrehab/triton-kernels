@@ -36,7 +36,13 @@ decode loop takes about 27 ms a token whatever the cache holds, so at equal batc
 format rarely shows. At equal memory it does: 56 GiB of cache at 32,768 tokens holds 14
 sequences in FP16 and 35 as 8-bit K with 4-bit V, which decode 1.58x the tokens per
 second at 0.3-0.7% of perplexity, or 1.90x with V stored tokens last. See
-[In a model](#in-a-model).
+[In a model](#in-a-model). vLLM and SGLang decode the FP16 cache at the same speed as this
+loop, so that baseline is a fair one: 1.86x over vLLM and 1.84x over SGLang. See
+[Against serving engines](#against-serving-engines).
+
+**It is not the fastest kernel on every GPU.** FlashInfer is faster in FP16 and on short
+single-sequence calls, and FOSCAR is 1.7-2.1x faster on H100. See
+[Against FlashInfer and FOSCAR](#against-flashinfer-and-foscar).
 
 Everything here was measured on two software stacks, and each number says which:
 Triton 3.0.0 with PyTorch 2.4.1, and Triton 3.9.0 with PyTorch 2.16.0, which is what
@@ -297,6 +303,8 @@ This is three models and one metric.
    `q . k_t = step_t * (q . code_t) + zero_t * sum(q)`. Dequantizing costs one multiply-add
    per score, not one per element, and the matrix product runs on the raw codes. V works
    the same way: the codes meet `p_t * step_t`, and the zeros add one running sum per query row.
+   This is not new here: FOSCAR ([arXiv 2611.09722](https://arxiv.org/abs/2611.09722),
+   November 2026) published it as *affine folding*. See [Related work](#related-work).
 2. **Codes stay integers.** A100 tensor cores multiply signed 8-bit integers. The query, and
    later the attention weights, are rounded to 15 bits and split into two 7-bit digits, so
    each product is two integer products. An 8-bit K tile then goes from global memory to
@@ -419,6 +427,10 @@ memory to the tensor cores without the single-byte loads described
 [below](#why-it-is-not-4x-faster). Memory, step and zero, and accuracy do not change.
 `rope_kv_append(..., v_tokens_last=True)` writes this layout directly.
 
+Ordering V for the product that reads it is not new either. FOSCAR's Hopper kernel packs V
+according to the transposed V tile, for the same reason (its Appendix A.1). What this page adds
+is what the order is worth in plain Triton on an A100, and which Triton versions it works on.
+
 A100, Triton 3.9.0 with PyTorch 2.16.0, block size 16, scattered pages. "Gain" is the usual
 layout's time divided by the tokens-last time:
 
@@ -480,6 +492,57 @@ Storing V with tokens last inside each block makes those columns contiguous, and
 the gather on Triton 3.3 and later: see [V with tokens last](#v-with-tokens-last). Triton 3.0
 compiles that layout to a longer loop than the usual one, so it is an option and not the
 default.
+
+## Against FlashInfer and FOSCAR
+
+One attention call on the llama3-8b shape (32 query heads, 8 KV heads, head dim 128), PyTorch
+2.16.0, Triton 3.9.0, two passes each. FlashInfer 0.7.8.post1 reads the same values from the same
+scattered 16-token pages. It ran in FP16 and BF16, with and without tensor cores; the table shows
+the fastest of the four. Its `plan()` serves all layers of a step, so its share (1/32) is a column of
+its own. "Gain" is FlashInfer's call time over ours for 8-bit K with 4-bit V tokens last.
+
+| GPU | Sequences | Context | FlashInfer | with plan / 32 | Ours, FP16 | Ours, K 8-bit V 4-bit last | Gain |
+|---|---|---|---|---|---|---|---|
+| A100 | 1 | 8,192 | 0.049 ms | 0.057 ms | 0.073-0.081 ms | 0.093-0.098 ms | 0.50-0.52x |
+| A100 | 1 | 32,768 | 0.113 ms | 0.118 ms | 0.126-0.127 ms | 0.107 ms | 1.06x |
+| A100 | 1 | 131,072 | 0.338-0.340 ms | 0.343-0.345 ms | 0.388-0.390 ms | 0.322 ms | 1.05-1.06x |
+| A100 | 8 | 8,192 | 0.192 ms | 0.197 ms | 0.208 ms | 0.148-0.154 ms | 1.25-1.30x |
+| A100 | 8 | 32,768 | 0.649 ms | 0.655 ms | 0.666 ms | 0.416 ms | 1.56x |
+| A100 | 8 | 131,072 | 2.46 ms | 2.46 ms | 2.57 ms | 1.49 ms | 1.65-1.66x |
+| H100 | 1 | 8,192 | 0.027-0.028 ms | 0.030 ms | 0.077-0.094 ms | 0.087-0.088 ms | 0.31x |
+| H100 | 1 | 32,768 | 0.068-0.069 ms | 0.071 ms | 0.080-0.081 ms | 0.091-0.092 ms | 0.75x |
+| H100 | 1 | 131,072 | 0.201 ms | 0.204 ms | 0.205-0.206 ms | 0.175 ms | 1.15x |
+| H100 | 8 | 8,192 | 0.111 ms | 0.114 ms | 0.127 ms | 0.091 ms | 1.22-1.23x |
+| H100 | 8 | 32,768 | 0.376 ms | 0.379 ms | 0.392-0.393 ms | 0.228-0.230 ms | 1.64-1.65x |
+| H100 | 8 | 131,072 | 1.43 ms | 1.43 ms | 1.45 ms | 0.77-0.78 ms | 1.84x |
+
+- **In FP16 FlashInfer is faster at every point**: by 2-5% with 8 sequences at 32,768 tokens and
+  above, by 2-19% with one sequence there, and by 1.5-3.4x with one sequence at 8,192 tokens.
+- **A call here costs more to launch.** On H100 with one sequence and 8,192 tokens both kernels take
+  27 microseconds of GPU time, but the whole call takes 87 here and 27 in FlashInfer.
+- **The split rule was fitted on A100.** On H100 the default is within 5% of the best split count at 7
+  of 8 points. At the eighth, 8-bit K with 4-bit V, one sequence, 131,072 tokens, 16 splits take
+  0.176 ms and 32 take 0.141 ms: 25% slower than it could be. Pass `num_splits=32` there.
+
+**FOSCAR** ([commit fd86e0e](https://github.com/FutureMLS-Lab/FOSCAR)) runs on Hopper and Blackwell
+only, so this is H100. Times are GPU time per call from FOSCAR's own harness, which flushes the L2
+cache and leaves launches out. Bytes are per cached token and KV head, K and V with their scales.
+
+| Kernel | Page | Bytes | 1 x 8,192 | 1 x 32,768 | 1 x 131,072 | 8 x 8,192 | 8 x 32,768 | 8 x 131,072 |
+|---|---|---|---|---|---|---|---|---|
+| FlashInfer 0.7.3, BF16 | 64 | 512 | 27 us | 65 us | 195-197 us | 107 us | 369 us | 1,414-1,415 us |
+| FOSCAR INT4 | 64 | 144 | 16 us | 34 us | 80 us | 44-45 us | 121 us | 426 us |
+| FOSCAR INT2 | 64 | 80 | 15 us | 26 us | 72 us | 32 us | 92-93 us | 335-347 us |
+| Ours, K 4-bit V 4-bit last (unsafe for accuracy) | 16 | 136 | 26 us | 58-60 us | 160-163 us | 80-82 us | 198-199 us | 627-630 us |
+| Ours, K 8-bit V 4-bit last (recommended) | 16 | 200 | 27 us | 61-62 us | 168-171 us | 85 us | 224 us | 767-770 us |
+| Ours, FP16 | 16 | 512 | 29 us | 67-68 us | 199 us | 121 us | 385-387 us | 1,445-1,447 us |
+
+- **FOSCAR INT4 is 1.7-2.1x faster than the format recommended here**, and 1.5-2.0x faster than the
+  format closest to its own (4-bit K and V). On Hopper, use it.
+- The page sizes differ because they have to: FOSCAR's is fixed at 64 tokens and tokens last stops at
+  32. With 32-token pages the recommended format takes 220 us at 8 x 32,768 and 770 us at
+  8 x 131,072 (one pass), so the page size does not explain the gap.
+- This compares speed. The accuracy of FOSCAR's format was not measured here.
 
 ## In a model
 
@@ -633,6 +696,66 @@ which measured both layouts side by side, two passes at 32,768 tokens on Triton 
 - **The answers are the same.** Over 15,360 scored tokens in 1,024-token windows, perplexity
   is 1.000x of the model's with 8-bit V and 1.006x with 4-bit V, in either layout.
 
+**On H100** (the same 56 GiB and 32,768 tokens, two passes, Triton 3.9.0):
+
+| Cache | Sequences | Tokens per second | vs FP16 | With a CUDA graph | vs FP16 | Perplexity vs model |
+|---|---|---|---|---|---|---|
+| FP16 | 14 | 473-474 | 1.00x | 507-508 | 1.00x | 1.000x |
+| 8-bit K, 8-bit V | 27 | 723-724 | 1.53x | 767 | 1.51x | 1.000-1.001x |
+| 8-bit K, 8-bit V, tokens last | 27 | 774 | 1.64x | 830-832 | 1.64x | 0.999-1.000x |
+| 8-bit K, 4-bit V | 35 | 891-892 | 1.88x | 952 | 1.88x | 1.006-1.007x |
+| 8-bit K, 4-bit V, tokens last | 35 | 1,004-1,005 | 2.12x | 1,058-1,059 | 2.09x | 1.004-1.009x |
+
+### Against serving engines
+
+The same model, 56 GiB of cache and 32,768 tokens on the A100, as many sequences as each cache
+holds. `benchmarks/bench_engine_decode.py` counts only the time in which every sequence is decoding,
+so prefill is excluded. Two passes each, which agree within 0.1 tokens per second for the engines.
+
+| Setup | Sequences | Tokens per second | vs vLLM FP16 |
+|---|---|---|---|
+| vLLM 0.36.0, FP16 | 14 | 293 | 1.00x |
+| SGLang 1.0.1, FP16 | 14 | 297 | 1.02x |
+| vLLM, `int8_per_token_head` | 27 | 286 | 0.98x |
+| vLLM, `int4_per_token_head` | 52 | 323 | 1.11x |
+| vLLM, `turboquant_k8v4` | 30 | 112 | 0.38x |
+| This loop, FP16 | 14 | 286-287 | 0.98x |
+| This loop, 8-bit K, 4-bit V tokens last | 35 | 545-546 | 1.86-1.87x |
+| This loop, the same with a CUDA graph | 35 | 565 | 1.93x |
+
+- **The FP16 baseline is a fair one.** This loop is within 4% of both engines in FP16.
+- **It is not a like-for-like race.** An engine also schedules requests, samples and returns tokens;
+  this loop decodes fixed text. vLLM ran on PyTorch 2.14.0. This loop gives the same speed there
+  (286 and 544-545 tokens per second) with Triton 3.9.0 forced over the 3.8 that PyTorch pins.
+- `turboquant_k8v4` keeps K in FP8, which the A100 has no hardware for, so its speed here says little
+  about newer GPUs. The accuracy of vLLM's formats was not measured here.
+- Both engines used `block_size` 16 where it can be set, no prefix cache, and FP16 weights. SGLang ran
+  with its prefill CUDA graphs off, because they do not fit beside 56 GiB of cache on this card.
+
+### Taking Python out of the step
+
+`--graph` replays each step as a CUDA graph. Everything that changes between steps is a tensor
+updated in place, and the wrapper is given the cache's capacity as `max_seq_len`. The harness checks
+that no kernel is autotuned during the capture, and compares 40 consecutive steps, across two cache
+blocks, with the same step run eagerly: no logit differed. Milliseconds per step, Llama-3.1-8B on the
+A100, two passes:
+
+| Context | Sequences | FP16, loop | K 8-bit V 4-bit last, loop | FP16, graph | K 8-bit V 4-bit last, graph | Gain with the graph |
+|---|---|---|---|---|---|---|
+| 4,096 | 1 | 27.5-27.6 | 28.7 | 12.5 | 12.5 | 1.00x |
+| 4,096 | 8 | 28.3-28.5 | 29.4-29.6 | 16.0 | 15.2 | 1.05x |
+| 32,768 | 1 | 27.7-27.8 | 28.9 | 14.9 | 14.5 | 1.03x |
+| 32,768 | 8 | 34.6 | 29.6-29.7 | 32.7 | 25.0 | 1.31x |
+
+- **The 27 ms floor was Python.** Without it a small step takes 12.5 ms, and at 8 sequences and 32,768
+  tokens the format is worth 1.31x at equal batch, against 1.17x in the loop.
+- **At equal memory the ratio does not move**: 299 tokens per second in FP16 and 565 with 8-bit K and
+  4-bit V tokens last, 1.89x. With the memory full the GPU was already the limit.
+- **A graph does not give the loop's exact tokens with a coded cache.** The fixed `max_seq_len` moves
+  the split and tile boundaries, and with them the rounding of the attention weights. Over 1,024
+  tokens the two choose the same next token 98% of the time on A100 and 97% on H100, about as often as
+  either agrees with the FP16 cache.
+
 **Triton 3.0.0** (one pass, 32,768 tokens, the same sequence counts). FP16 decodes 280
 tokens per second; 8-bit K with 4-bit V 394 (1.41x); a band of 64 356 (1.27x); a band of
 32 356 (1.27x); plain 4-bit 489 (1.75x). A band reads more slowly on Triton 3.0.0, so
@@ -641,8 +764,8 @@ there it decodes fewer tokens than 8-bit K with 4-bit V while holding more seque
 ### Reading these numbers
 
 - **It is a Python loop.** An engine that spends less than 0.85 ms a layer outside
-  attention would see the format earlier, at smaller batches and shorter contexts. This
-  harness shows what a direct integration gets.
+  attention would see the format earlier, at smaller batches and shorter contexts, as the
+  runs with a CUDA graph do. This harness shows what a direct integration gets.
 - **Teacher-forced, on WikiText-2.** No sampling, no task metric. A batch in the capacity
   runs repeats 4 distinct sequences.
 - **Blocks are allocated in order**, one run of consecutive blocks per sequence. The
@@ -671,7 +794,7 @@ and 4-bit V, over block sizes 1 to 32, bad block ids, empty sequences, every aut
 a 100,000-token context and a cache past 2^31 bytes.
 
 All 176 tests pass on A100 with Triton 3.9.0 and PyTorch 2.16.0; 161 of them also run without
-a GPU. On Triton 3.0.0 with PyTorch 2.4.1, 128 pass and the 48 that read V tokens last are
+a GPU. All 176 also pass on H100 with the same versions. On Triton 3.0.0 with PyTorch 2.4.1, 128 pass and the 48 that read V tokens last are
 skipped, because that layout needs Triton 3.3. One test checks that the Hub copy of the
 kernel matches the source.
 
@@ -709,10 +832,38 @@ python benchmarks/bench_decode_in_model.py long --model $M --batches 8,1 --backe
 python benchmarks/bench_decode_in_model.py capacity --model $M --contexts 32768 --kv-gib 56 --out capacity.json
 python benchmarks/bench_decode_in_model.py capacity --model $M --contexts 32768 --kv-gib 56 \
     --formats fp16,k8v8,k8v8tl,k8v4,k8v4tl,band64,band64tl --out capacity_layouts.json   # tl = V tokens last
+python benchmarks/bench_decode_in_model.py capacity --model $M --contexts 32768 --kv-gib 56 \
+    --formats fp16,k8v4tl --graph --out capacity_graph.json                               # replay a CUDA graph
+```
+
+The comparisons with other implementations. FlashInfer compiles its kernels on first use and needs
+nvcc 13. Run the engines from another folder than this repo: its `triton_kernels` package hides the
+one vLLM imports.
+
+```bash
+python benchmarks/bench_vs_flashinfer.py --out vs_flashinfer.json
+python benchmarks/bench_vs_foscar.py --foscar /path/to/FOSCAR --out vs_foscar.json        # Hopper
+python benchmarks/bench_decode_attention.py --sweep-splits --k8v4-last --out splits.json
+python /path/to/triton-kernels/benchmarks/bench_engine_decode.py vllm --model $M --out vllm.json
+python /path/to/triton-kernels/benchmarks/bench_engine_decode.py sglang --model $M --out sglang.json
 ```
 
 `--backend reference` runs the same loop on the PyTorch references of both kernels, which
 needs no GPU and is how the harness itself was checked.
+
+## Related work
+
+- **FOSCAR** ([arXiv 2611.09722](https://arxiv.org/abs/2611.09722),
+  [code](https://github.com/FutureMLS-Lab/FOSCAR)) reads 2-bit and 4-bit caches on Hopper and
+  Blackwell. It published two ideas this kernel also uses: affine folding, which moves the scale
+  and offset off the individual values and onto the other operand or the output of each matrix
+  product, and, in its Hopper kernel (Appendix A.1), packing V by the transposed tile. It goes
+  further on both, with warp-specialized pipelines and 2-bit codes.
+- **vLLM** 0.36 ships `int8_per_token_head` and `int4_per_token_head` caches, read by Triton
+  kernels of its own. The 4-bit one rotates K and V before quantizing them.
+- **Block-GTQ** ([arXiv 2606.24033](https://arxiv.org/abs/2606.24033)) assigns bits to each rotary
+  block of the key by a query-key energy score. The band here is a fixed, much simpler rule from
+  a related observation.
 
 ## Limitations and future work
 
@@ -732,17 +883,24 @@ needs no GPU and is how the harness itself was checked.
   emulating the format in PyTorch, and two of them again with the kernels in the loop, up
   to 32,768 tokens. No task metric, and no model larger than 8B.
 - **In a Python decode loop the format does not change the time per token** until
-  attention outgrows the loop's own overhead. What it changes is how many sequences fit:
-  see [In a model](#in-a-model).
-- **No serving engine.** The model runs are a harness around Hugging Face modules, not
-  vLLM or another engine, and the cache's blocks are allocated in order.
+  attention outgrows the loop's own overhead. A CUDA graph removes most of that overhead:
+  see [Taking Python out of the step](#taking-python-out-of-the-step).
+- **Not integrated into a serving engine.** The model runs are a harness around Hugging Face
+  modules, compared with vLLM and SGLang but not running inside them, and the cache's blocks are
+  allocated in order.
+- **Slower than FlashInfer in FP16 and on short single-sequence calls**, where launching the
+  kernels costs more than running them, and slower than FOSCAR on H100: see
+  [Against FlashInfer and FOSCAR](#against-flashinfer-and-foscar).
 - **Writing a coded cache**: `rope_kv_append` writes this format directly, bit for bit
   what `quantize_kv` gives on an FP16 cache. See [rope.md](rope.md#writing-a-quantized-cache).
 - **Tuning noise with one sequence.** In one run the autotuner picked a config that took
   0.56 ms on a 4-bit point the benchmark measured at 0.39 ms.
 - **Tuned on A100 and Triton 3.0.0 only.** The split rule and the config list come from
-  one card and one compiler version.
-- **AMD MI300X and H100**: the kernels compile for both, but have not run on either.
-- **vLLM**: no comparison yet with its paged-attention kernel.
+  one card and one compiler version. On H100 the default split count costs 25% at one of the 8
+  points swept, and up to 5% at the others.
+- **AMD MI300X**: the kernels compile for it, but have not run on the hardware.
+- **Triton 3.10** will turn FP fusion off by default. With fusion off on Triton 3.9.0 every test
+  passes and 8-bit K with 4-bit V tokens last is about 4% slower per call (A100, 8 sequences, 32,768
+  tokens and above).
 - **Multiple GPUs**: not tested with tensors on a GPU other than the current device.
 - **`max_seq_len`**: without it the call reads `seq_lens.max()`, which forces a device sync.

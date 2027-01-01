@@ -246,6 +246,26 @@ class KernelAttention:
         return out
 
 
+class GraphKernelAttention(KernelAttention):
+    """The same two kernels with nothing that changes between steps outside a GPU buffer.
+
+    A CUDA graph replays fixed launches, so the position-dependent inputs are updated in
+    place and the context length the wrapper sees is the cache's capacity. The kernel still
+    reads the real lengths from `lens`.
+    """
+
+    def __init__(self, cache: PagedCache, cos: torch.Tensor, sin: torch.Tensor):
+        super().__init__(cache, cos, sin)
+        super().begin(0, cache.B)
+        self.t = cache.capacity - 1
+
+    def begin(self, t: int, B: int) -> None:
+        self.c.copy_(self.cos[t:t + 1].expand(B, -1))
+        self.s.copy_(self.sin[t:t + 1].expand(B, -1))
+        torch.add(self.cache.base, t, out=self.slots)
+        self.lens.fill_(t + 1)
+
+
 class ReferenceAttention(KernelAttention):
     """The PyTorch references of both kernels, behind the same calls."""
 
@@ -330,9 +350,13 @@ class Decoder:
 
     def step(self, tokens: torch.Tensor, t: int, attention, clock: Clock) -> torch.Tensor:
         """One decode step for B sequences at position t. Returns logits (B, vocab)."""
-        B = tokens.shape[0]
         clock.start()
-        attention.begin(t, B)
+        attention.begin(t, tokens.shape[0])
+        return self.forward(tokens, attention, clock)
+
+    def forward(self, tokens: torch.Tensor, attention, clock: Clock) -> torch.Tensor:
+        """The GPU work of a step, after `attention.begin`. What a CUDA graph captures."""
+        B = tokens.shape[0]
         x = self.body.embed_tokens(tokens)
         for i, layer in enumerate(self.layers):
             a = layer.self_attn
@@ -385,6 +409,10 @@ def make_attention(backend: str, fmt: str, dec: Decoder, B: int, capacity: int, 
     return (KernelAttention if backend == "kernel" else ReferenceAttention)(cache, cos, sin)
 
 
+def kernel_attention(args: argparse.Namespace):
+    return GraphKernelAttention if args.graph else KernelAttention
+
+
 def usable_formats(names: List[str], D: int) -> List[str]:
     return [f for f in names if D >= 2 * FORMATS[f][1]]
 
@@ -430,14 +458,82 @@ def run_windows(dec: Decoder, args: argparse.Namespace) -> dict:
 
 
 @torch.no_grad()
+def capture(dec: Decoder, attention: GraphKernelAttention, ids: torch.Tensor, t0: int, off: Clock,
+            check_steps: int = 40):
+    """Capture a decode step as a CUDA graph. Returns (step function, how it compares with the eager loops).
+
+    The comparison covers `check_steps` consecutive steps, so it crosses cache blocks: against
+    the ordinary loop, and against the graph's own step run eagerly.
+    """
+    B = ids.shape[0]
+    tokens = ids[:, t0].clone()
+
+    def static_step(t: int) -> torch.Tensor:
+        tokens.copy_(ids[:, t])
+        attention.begin(t, B)
+        return dec.forward(tokens, attention, off)
+
+    # Decoding the same tokens again rewrites the same slots, so the runs do not disturb each other.
+    ordinary = KernelAttention(attention.cache, attention.cos, attention.sin)
+    steps = range(t0, t0 + check_steps)
+    loop = [dec.step(ids[:, t], t, ordinary, off).float().cpu() for t in steps]
+    # subhadipmitra@, 2027-01-01: autotuning times many configs on the first call for a key,
+    # which a graph must not contain. Tune eagerly, then check that the capture added no key.
+    eager = [static_step(t).float().cpu() for t in steps]
+    tuned = tuning_keys()
+    static_step(t0)
+    sync(dec.device)
+    if tuning_keys() != tuned:
+        raise RuntimeError("autotuning had not settled before the capture")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        logits = dec.forward(tokens, attention, off)
+    if tuning_keys() != tuned:
+        raise RuntimeError("a kernel was autotuned inside the graph")
+
+    def step(t: int) -> torch.Tensor:
+        tokens.copy_(ids[:, t])
+        attention.begin(t, ids.shape[0])
+        graph.replay()
+        return logits
+
+    replayed = [step(t).float().cpu() for t in steps]
+
+    def compare(other: List[torch.Tensor]) -> dict:
+        return dict(max_logit_diff=max((a - b).abs().max().item() for a, b in zip(replayed, other)),
+                    top1_same=sum((a.argmax(-1) == b.argmax(-1)).sum().item() for a, b in zip(replayed, other))
+                    / (B * check_steps))
+
+    check = dict(steps=check_steps, first=t0, blocks_crossed=(t0 + check_steps - 1) // BLOCK_SIZE - t0 // BLOCK_SIZE,
+                 vs_loop=compare(loop), vs_eager_static=compare(eager),
+                 loop_vs_eager_static=max((a - b).abs().max().item() for a, b in zip(loop, eager)),
+                 tuned_keys={k: len(v) for k, v in tuned.items()})
+    print(f"  graph check: {check}", flush=True)
+    return step, check
+
+
+def tuning_keys() -> Dict[str, List[str]]:
+    """The keys every autotuned kernel of the step has settled so far."""
+    out = {}
+    for module in ("triton_kernels.decode_attention", "triton_kernels.rope"):
+        for name, f in vars(sys.modules[module]).items():
+            if hasattr(f, "configs") and hasattr(f, "cache"):
+                out[name] = sorted(str(k) for k in f.cache)
+    return out
+
+
+@torch.no_grad()
 def decode(dec: Decoder, attention, ids: torch.Tensor, t0: int, t1: int, warmup: int, profile: int) -> dict:
     """Decode positions [t0, t1) of every sequence, teacher forced, and time each step."""
     off = Clock(dec.device, False)
     times, nll, top = [], [], []
+    step, graph_check = lambda t: dec.step(ids[:, t], t, attention, off), None
+    if isinstance(attention, GraphKernelAttention):
+        step, graph_check = capture(dec, attention, ids, t0, off)
     for t in range(t0, t1):
         sync(dec.device)
         start = time.perf_counter()
-        logits = dec.step(ids[:, t], t, attention, off)
+        logits = step(t)
         sync(dec.device)
         times.append(time.perf_counter() - start)
         logp = torch.log_softmax(logits.float(), dim=-1)
@@ -456,7 +552,7 @@ def decode(dec: Decoder, attention, ids: torch.Tensor, t0: int, t1: int, warmup:
         ms_p10=1e3 * timed[len(timed) // 10], ms_p90=1e3 * timed[(9 * len(timed)) // 10],
         split_ms={k: 1e3 * v / max(profile, 1) for k, v in clock.total.items()},
         ppl=math.exp(min(nll.double().mean().item(), 50)),
-        nll=nll.tolist(), top=torch.stack(top).tolist(), step_ms=[1e3 * x for x in times],
+        graph_check=graph_check, nll=nll.tolist(), top=torch.stack(top).tolist(), step_ms=[1e3 * x for x in times],
     )
 
 
@@ -494,7 +590,7 @@ def run_long(dec: Decoder, args: argparse.Namespace) -> dict:
             from triton_kernels.decode_attention import quantize_kv as quantize
         else:
             from reference.decode_attention_reference import quantize_kv_reference as quantize
-        Attention = KernelAttention if args.backend == "kernel" else ReferenceAttention
+        Attention = kernel_attention(args) if args.backend == "kernel" else ReferenceAttention
     formats = ["fp16"] if torch_run else usable_formats(args.formats, D)
     results = []
     # subhadipmitra@, 2027-01-02: longest context first. An FP16 run decodes into the
@@ -583,7 +679,7 @@ def run_capacity(dec: Decoder, args: argparse.Namespace) -> dict:
             else:
                 cache = PagedCache(fmt, layers, B, T, HK, D, dec.device)
                 cache.fill(master, T - N, quantize)
-                attention = (KernelAttention if args.backend == "kernel" else ReferenceAttention)(cache, cos, sin)
+                attention = (kernel_attention(args) if args.backend == "kernel" else ReferenceAttention)(cache, cos, sin)
                 r["allocated_kv_bytes"] = cache.nbytes()
             r.update(decode(dec, attention, ids[torch.arange(B) % distinct], T - N, T, args.warmup, args.profile))
             s = r["split_ms"]
@@ -626,7 +722,11 @@ def main() -> None:
     p.add_argument("--kv-gib", type=float, default=52.0, help="capacity: bytes of KV cache each format may use")
     p.add_argument("--max-batch", type=int, default=256, help="capacity: upper bound on the sequences")
     p.add_argument("--distinct", type=int, default=4, help="capacity: distinct sequences a batch repeats")
+    p.add_argument("--graph", action="store_true",
+                   help="long and capacity: replay each step as a CUDA graph, to take Python out of it")
     args = p.parse_args()
+    if args.graph and (args.backend != "kernel" or args.experiment == "windows"):
+        p.error("--graph needs --backend kernel and the long or capacity experiment")
 
     device = torch.device(args.device)
     dec = Decoder(args.model, getattr(torch, args.dtype), device)
