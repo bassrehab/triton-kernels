@@ -24,6 +24,28 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("layout", ["interleaved", "transposed", "row_gap"])
+def test_strided_views(fused, layout):
+    values = torch.arange(8 * 128, device="cuda", dtype=torch.float32).view(8, 128)
+    if layout == "interleaved":
+        x, residual = values[:, ::2], values[:, 1::2]
+    elif layout == "transposed":
+        x, residual = values[:, :64].t(), values[:, 64:].t()
+    else:
+        x, residual = values[:, :64], values[:, 64:]
+    weight = torch.ones(x.size(-1), device="cuda")
+    if layout == "row_gap":
+        weight = torch.linspace(0.5, 1.5, 2 * x.size(-1), device="cuda")[::2]
+    if fused:
+        actual = rmsnorm_residual_fused(x, residual, weight)
+        expected = rmsnorm_residual_torch(x, residual, weight)
+    else:
+        actual = rmsnorm(x, weight)
+        expected = rmsnorm_torch(x, weight)
+    torch.testing.assert_close(actual, expected)
+
+
 class TestRMSNorm:
     """Test suite for RMSNorm kernel."""
 
