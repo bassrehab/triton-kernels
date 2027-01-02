@@ -524,7 +524,9 @@ def run_long(dec: Decoder, args: argparse.Namespace) -> dict:
                       f"({B / r['ms_median'] * 1e3:7.1f} tok/s)  append {s['append']:6.2f}  attention {s['attention']:6.2f}  "
                       f"other {s['other']:6.2f}  ppl {r['ppl']:.3f} (model {r['model_ppl']:.3f})  "
                       f"KV {r['kv_bytes'] / 2 ** 30:6.2f} GiB", flush=True)
-                del attention
+                # subhadipmitra@, 2027-01-02: `cache` must go too. Left alive, it stays allocated
+                # next to the following format's cache and runs an 80 GB GPU out of memory.
+                attention = cache = None
                 if dec.device.type == "cuda":
                     torch.cuda.empty_cache()
     return dict(results=results, decoded_steps=N, warmup=args.warmup)
