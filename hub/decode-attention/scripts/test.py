@@ -50,6 +50,10 @@ v_codes, v_qparams = attn.quantize_kv(v_cache, bits=4)
 coded = attn.decode_attention(q, k_codes, v_codes, block_table, seq_lens,
                               k_qparams=k_qparams, v_qparams=v_qparams)
 assert (coded.float() - ref).abs().max() < 0.3
+# The same codes with V stored tokens last.
+last = attn.decode_attention(q, k_codes, v_codes.permute(0, 2, 3, 1).contiguous(), block_table, seq_lens,
+                             k_qparams=k_qparams, v_qparams=v_qparams, v_tokens_last=True)
+torch.testing.assert_close(last, coded, rtol=1e-2, atol=1e-2)
 
 # 3. A 4-bit cache written by the published rope kernel, read back by this one.
 L = 100

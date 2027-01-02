@@ -152,16 +152,17 @@ def _codes_banded(x, step, zero, step_w, zero_w, wide):
 
 
 @triton.jit
-def _store_codes(Dst, codes, row_mask, count, BLOCK_H: tl.constexpr, WIDTH: tl.constexpr, BITS: tl.constexpr):
-    """Store `count` codes per row at Dst: one per byte, or two per byte at 4 bits."""
+def _store_codes(Dst, codes, row_mask, count, BLOCK_H: tl.constexpr, WIDTH: tl.constexpr, BITS: tl.constexpr,
+                 STEP: tl.constexpr):
+    """Store `count` codes per row at Dst, one or (at 4 bits) two per byte, with the bytes STEP apart."""
     if BITS == 8:
         offs = tl.arange(0, WIDTH)
-        tl.store(Dst + offs[None, :], codes.to(Dst.dtype.element_ty), mask=row_mask & (offs[None, :] < count))
+        tl.store(Dst + offs[None, :] * STEP, codes.to(Dst.dtype.element_ty), mask=row_mask & (offs[None, :] < count))
     else:
         # Element 2i goes in the low nibble of byte i and element 2i + 1 in the high nibble.
         even, odd = tl.split(tl.reshape(codes, (BLOCK_H, WIDTH // 2, 2)))
         offs = tl.arange(0, WIDTH // 2)
-        tl.store(Dst + offs[None, :], (even | (odd << 4)).to(Dst.dtype.element_ty),
+        tl.store(Dst + offs[None, :] * STEP, (even | (odd << 4)).to(Dst.dtype.element_ty),
                  mask=row_mask & (offs[None, :] < count // 2))
 
 
@@ -235,8 +236,8 @@ def _rotate_quantize_heads(
             # Pair p is elements p and p + R / 2: the band is the end of each half.
             tl.store(dst_h + offs_p[None, :] - first, c1.to(Dst.dtype.element_ty), mask=w_mask)
             tl.store(dst_h + BAND // 2 + offs_p[None, :] - first, c2.to(Dst.dtype.element_ty), mask=w_mask)
-            _store_codes(dst_h + BAND, c1, h_mask, first, BLOCK_H, HALF, 4)
-            _store_codes(dst_h + BAND + first // 2, c2, h_mask, first, BLOCK_H, HALF, 4)
+            _store_codes(dst_h + BAND, c1, h_mask, first, BLOCK_H, HALF, 4, 1)
+            _store_codes(dst_h + BAND + first // 2, c2, h_mask, first, BLOCK_H, HALF, 4, 1)
         return
 
     lo1, hi1 = _row_range(y1, p_mask)
@@ -256,15 +257,15 @@ def _rotate_quantize_heads(
     c2 = _codes(y2, step, zero, BITS)
     if INTERLEAVED:
         if BITS == 8:
-            _store_codes(dst_h, tl.reshape(tl.join(c1, c2), (BLOCK_H, 2 * HALF)), h_mask, R, BLOCK_H, 2 * HALF, BITS)
+            _store_codes(dst_h, tl.reshape(tl.join(c1, c2), (BLOCK_H, 2 * HALF)), h_mask, R, BLOCK_H, 2 * HALF, BITS, 1)
         else:
             # A rotation pair is elements 2i and 2i + 1, which is exactly one byte.
             tl.store(dst_h + offs_p[None, :], (c1 | (c2 << 4)).to(Dst.dtype.element_ty), mask=p_mask)
     else:
-        _store_codes(dst_h, c1, h_mask, R // 2, BLOCK_H, HALF, BITS)
-        _store_codes(dst_h + (R // 2) * BITS // 8, c2, h_mask, R // 2, BLOCK_H, HALF, BITS)
+        _store_codes(dst_h, c1, h_mask, R // 2, BLOCK_H, HALF, BITS, 1)
+        _store_codes(dst_h + (R // 2) * BITS // 8, c2, h_mask, R // 2, BLOCK_H, HALF, BITS, 1)
     if TAIL > 0:
-        _store_codes(dst_h + R * BITS // 8, _codes(tail, step, zero, BITS), h_mask, D - R, BLOCK_H, TAIL, BITS)
+        _store_codes(dst_h + R * BITS // 8, _codes(tail, step, zero, BITS), h_mask, D - R, BLOCK_H, TAIL, BITS, 1)
 
 
 # subhadipmitra@, 2026-12-30: BLOCK_H is the main knob. Larger tiles reuse one cos/sin
@@ -337,7 +338,7 @@ def _rope_kernel(
 # as long as the inputs do not share memory with the caches (rope_kv_append rejects that).
 # Anything that accumulates (atomic_add) would need reset_to_zero here, and that would
 # wipe the cache.
-@triton.autotune(configs=_ROPE_CONFIGS, key=_ROPE_KEY + ['K_BITS', 'V_BITS', 'K_BAND'])
+@triton.autotune(configs=_ROPE_CONFIGS, key=_ROPE_KEY + ['K_BITS', 'V_BITS', 'K_BAND', 'V_BLOCK'])
 @triton.jit
 def _rope_kv_append_kernel(
     Q, K, V,                      # Inputs: [T, NUM_HQ, D], [T, NUM_HK, D] x 2
@@ -366,6 +367,7 @@ def _rope_kv_append_kernel(
     K_BITS: tl.constexpr,         # 0 for a floating-point cache, or 8 or 4 for codes
     V_BITS: tl.constexpr,
     K_BAND: tl.constexpr,         # 0, or the number of K elements kept at 8 bits in a 4-bit row
+    V_BLOCK: tl.constexpr,        # block size of a coded V stored [NUM_BLOCKS, NUM_HK, bytes, V_BLOCK], else 0
     # subhadipmitra@, 2026-12-30: BLOCK_H stays last. It comes from the autotune config, and
     # Triton 3.0 builds the tuning key from the arguments the caller passed, by position:
     # an autotuned argument placed before a key argument shifts every key after it.
@@ -421,7 +423,15 @@ def _rope_kv_append_kernel(
                     lo, hi = _row_range(v, v_mask)
                     step, zero = _store_qparams(VQ + slot * stride_vqs + offs_h * stride_vqh, lo, hi,
                                                 offs_h < NUM_HK, V_BITS)
-                    _store_codes(v_dst, _codes(v, step, zero, V_BITS), h_mask, D, BLOCK_H, BLOCK_D, V_BITS)
+                    if V_BLOCK > 0:
+                        # subhadipmitra@, 2027-01-02: tokens last, so this token owns one
+                        # byte in every V_BLOCK. The scattered store is the price of the
+                        # faster read; there is no wide store for it.
+                        v_dst = (VCache + (slot // V_BLOCK) * stride_vcs + offs_h[:, None] * stride_vch
+                                 + slot % V_BLOCK)
+                        _store_codes(v_dst, _codes(v, step, zero, V_BITS), h_mask, D, BLOCK_H, BLOCK_D, V_BITS, V_BLOCK)
+                    else:
+                        _store_codes(v_dst, _codes(v, step, zero, V_BITS), h_mask, D, BLOCK_H, BLOCK_D, V_BITS, 1)
 
 
 def _check_inputs(
@@ -565,6 +575,7 @@ def rope_kv_append(
     interleaved: bool = False,
     k_qparams: Optional[torch.Tensor] = None,
     v_qparams: Optional[torch.Tensor] = None,
+    v_tokens_last: bool = False,
 ) -> torch.Tensor:
     """
     Rotate Q and K, and write rotated K and V into the KV cache, in one launch.
@@ -603,6 +614,10 @@ def rope_kv_append(
         result is the format `decode_attention` reads, and the same bytes as appending in
         FP16 and then calling `quantize_kv` on the cache. For a banded K cache the last
         dim is 4: step and zero of the 4-bit elements, then of the band.
+    v_tokens_last : bool
+        Write V codes in the layout (num_blocks, kv_heads, bytes, block_size), which
+        `decode_attention(..., v_tokens_last=True)` reads faster on current Triton. Both
+        caches must then be paged. `v_qparams` and the slots do not change.
 
     Returns
     -------
@@ -615,8 +630,13 @@ def rope_kv_append(
     if slot_mapping.shape != (T,) or slot_mapping.is_floating_point():
         raise ValueError(f"slot_mapping must be an integer tensor of shape ({T},)")
     k_bits, k_band = _cache_bits(k_cache, k_qparams, num_hk, D, "k")
-    v_bits, _ = _cache_bits(v_cache, v_qparams, num_hk, D, "v")
-    if k_cache.shape[:-1] != v_cache.shape[:-1]:
+    if v_tokens_last and (v_cache.dim() != 4 or v_cache.is_floating_point() or not v_cache.is_contiguous()):
+        raise ValueError("v_tokens_last needs a contiguous v_cache of codes with shape "
+                         "(num_blocks, kv_heads, bytes, block_size)")
+    # A view in the usual dim order, so that one set of checks covers both layouts.
+    v_rows = v_cache.movedim(-1, 1) if v_tokens_last else v_cache
+    v_bits, _ = _cache_bits(v_rows, v_qparams, num_hk, D, "v")
+    if k_cache.shape[:-1] != v_rows.shape[:-1]:
         raise ValueError(f"caches must have the same slots and heads, got {tuple(k_cache.shape)} "
                          f"and {tuple(v_cache.shape)}")
     # subhadipmitra@, 2026-12-30: two 4-bit elements share a byte, and the kernel packs
@@ -638,7 +658,7 @@ def rope_kv_append(
     if any(t.stride(-1) != 1 for t in written):
         raise ValueError("k_cache, v_cache and their qparams must be contiguous in the last dim")
     k_flat = k_cache.view(-1, num_hk, k_cache.shape[-1])
-    v_flat = v_cache.view(-1, num_hk, v_cache.shape[-1])
+    v_flat = v_cache if v_tokens_last else v_cache.view(-1, num_hk, v_cache.shape[-1])
     k_qp = k_qp.view(-1, num_hk, 4 if k_band else 2) if k_bits else k_qp
     v_qp = v_qp.view(-1, num_hk, 2) if v_bits else v_qp
 
@@ -677,6 +697,7 @@ def rope_kv_append(
         D=D, R=R, BLOCK_D=triton.next_power_of_2(D),
         HALF=HALF, TAIL=TAIL, INTERLEAVED=interleaved,
         K_BITS=k_bits, V_BITS=v_bits, K_BAND=k_band,
+        V_BLOCK=v_cache.shape[-1] if v_tokens_last else 0,
     )
     return q_out
 

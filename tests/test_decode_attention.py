@@ -30,6 +30,17 @@ requires_triton = pytest.mark.skipif(
 )
 
 
+def _triton_version():
+    try:
+        import triton
+    except ImportError:
+        return (0, 0)
+    return tuple(int(x) for x in triton.__version__.split(".")[:2])
+
+
+requires_tokens_last = pytest.mark.skipif(_triton_version() < (3, 3), reason="v_tokens_last needs Triton 3.3")
+
+
 @pytest.fixture(autouse=True)
 def _pin_config_in_interpreter(monkeypatch):
     # The CPU interpreter cannot time several autotune configs; on a GPU this does nothing.
@@ -87,6 +98,11 @@ def _keys_with_a_fixed_part(k, interleaved, band=32):
     fixed = torch.zeros(D, device=k.device)
     fixed[band_elements(D, band, interleaved)] = torch.linspace(-30, 30, band, device=k.device)
     return (k.float() + fixed).to(k.dtype)
+
+
+def _tokens_last(codes):
+    """V codes in the layout of `v_tokens_last`: (num_blocks, kv_heads, bytes, block_size)."""
+    return codes.permute(0, 2, 3, 1).contiguous()
 
 
 def test_hub_copy_matches_source():
@@ -321,6 +337,117 @@ class TestDecodeAttentionKernel:
         _assert_close(out, decode_attention_reference(q, k_values, v_values, keep,
                                                       torch.tensor([16, 0, 0], device=DEVICE)))
 
+    @requires_tokens_last
+    @pytest.mark.parametrize("k_format", ["fp16", "8-bit", "4-bit", "banded"])
+    @pytest.mark.parametrize("v_bits", [8, 4])
+    @pytest.mark.parametrize("B,HQ,HK,D,seq_lens,block_size,num_splits", [
+        (2, 8, 2, 64, [37, 5], 4, 3),           # chunks of 13 tokens, rounded up to whole blocks
+        (2, 12, 4, 80, [29, 64], 4, 5),         # head dim not a power of two: the padding is masked
+        (1, 8, 2, 128, [300], 16, 8),           # several tiles per split
+        (2, 32, 1, 64, [40, 9], 32, 2),         # one block per tile, and MQA
+        (2, 8, 2, 64, [33, 20], 1, 2),          # every token in a block of its own
+    ])
+    def test_tokens_last_v_matches_reference(self, k_format, v_bits, B, HQ, HK, D, seq_lens, block_size, num_splits):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(B, HQ, HK, D, seq_lens, block_size)
+        if k_format == "banded":
+            k_codes, k_qp, k_values = _banded(k, False)
+        else:
+            k_codes, k_qp, k_values = _coded(k, {"fp16": 0, "8-bit": 8, "4-bit": 4}[k_format])
+        v_codes, v_qp, v_values = _coded(v, v_bits)
+        # An FP32 query gives an FP32 output, so the tolerance can be the kernel's own rounding.
+        # An FP16 K cache needs an FP16 query; its output is rounded to about 1e-3.
+        q = q if k_format == "fp16" else q.float()
+        out = decode_attention(q, k_codes, _tokens_last(v_codes), table, lens, num_splits=num_splits,
+                               k_qparams=k_qp, v_qparams=v_qp, v_tokens_last=True)
+        torch.testing.assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens),
+                                   rtol=0, atol=4e-3 if k_format == "fp16" else 1e-3)
+
+    @requires_tokens_last
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_tokens_last_v_with_bad_blocks_and_empty_sequences(self, bits):
+        """The V load has no token mask, so tokens that must not count are the case to check."""
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(3, 8, 2, 64, [24, 0, 12])
+        # subhadipmitra@, 2027-01-02: bad block ids read block 0. Make its values huge, and
+        # those of every slot past a sequence's end, so that a weight that is only nearly
+        # zero shows.
+        v[0] = 1000.0 + 100.0 * v[0]
+        k_codes, k_qp, k_values = _coded(k, bits)
+        v_codes, v_qp, v_values = _coded(v, bits)
+        bad = torch.where(table == 0, torch.full_like(table, k.shape[0] - 1), table)
+        good = bad.clone()
+        bad[0, -1] = -1
+        bad[0, 0] = k.shape[0] + 5                                        # the first tile starts masked
+        bad[2] = -1                                                       # tokens, but none readable
+        keep = good.clone()
+        keep[0, :4] = good[0, 1:5]
+        out = decode_attention(q, k_codes, _tokens_last(v_codes), bad, lens, k_qparams=k_qp, v_qparams=v_qp,
+                               v_tokens_last=True)
+        assert not out[1].any() and not out[2].any()
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, keep,
+                                                      torch.tensor([16, 0, 0], device=DEVICE)))
+
+    @requires_tokens_last
+    def test_a_cache_without_blocks_gives_zeros(self):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(1, 8, 2, 64, [24])
+        v_codes, v_qp, _ = _coded(v, 8)
+        assert not decode_attention(q, k[:0], v[:0], table, lens).any()
+        assert not decode_attention(q, k[:0], _tokens_last(v_codes)[:0], table, lens, v_qparams=v_qp[:0],
+                                    v_tokens_last=True).any()
+
+    @requires_tokens_last
+    def test_every_autotune_config_with_tokens_last_v(self, monkeypatch):
+        from triton_kernels.decode_attention import _decode_split_kernel, decode_attention
+
+        q, k, v, table, lens = _case(2, 12, 4, 64, [45, 150], 8)
+        k_codes, k_qp, k_values = _coded(k, 8)
+        for bits in (8, 4):
+            v_codes, v_qp, v_values = _coded(v, bits)
+            ref = decode_attention_reference(q, k_values, v_values, table, lens)
+            for cfg in _ALL_SPLIT_CONFIGS:
+                monkeypatch.setattr(_decode_split_kernel, "configs", [cfg])
+                monkeypatch.setattr(_decode_split_kernel, "cache", {})
+                _assert_close(decode_attention(q, k_codes, _tokens_last(v_codes), table, lens, num_splits=3,
+                                               k_qparams=k_qp, v_qparams=v_qp, v_tokens_last=True), ref)
+
+    def test_tokens_last_v_refuses_an_old_triton(self, monkeypatch):
+        """Triton 3.0 aborts the process on some tokens-last tiles, so it must never get to compile one."""
+        import triton
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(1, 8, 2, 64, [8])
+        codes, qp = quantize_kv_reference(v, 8)
+        monkeypatch.setattr(triton, "__version__", "3.1.0")
+        with pytest.raises(RuntimeError, match="needs Triton 3.3"):
+            decode_attention(q, k, _tokens_last(codes), table, lens, v_qparams=qp, v_tokens_last=True)
+
+    @requires_tokens_last
+    def test_tokens_last_v_rejects_what_it_cannot_read(self):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(1, 8, 2, 64, [8])
+        codes, qp = quantize_kv_reference(v, 8)
+        last = _tokens_last(codes)
+        with pytest.raises(ValueError, match="floating point"):
+            decode_attention(q, k, v.permute(0, 2, 3, 1).contiguous(), table, lens, v_tokens_last=True)
+        with pytest.raises(ValueError, match="same blocks and heads"):
+            decode_attention(q, k, codes, table, lens, v_qparams=qp, v_tokens_last=True)      # the usual layout
+        with pytest.raises(ValueError, match="same blocks and heads"):
+            decode_attention(q, k, last, table, lens, v_qparams=qp)                           # the flag forgotten
+        with pytest.raises(ValueError, match="must be contiguous"):
+            decode_attention(q, k, codes.permute(0, 2, 3, 1), table, lens, v_qparams=qp, v_tokens_last=True)
+        with pytest.raises(ValueError, match="v_qparams must be"):
+            decode_attention(q, k, last, table, lens, v_tokens_last=True)
+        q, k, v, table, lens = _case(1, 8, 2, 64, [8], block_size=5)
+        codes, qp = quantize_kv_reference(v, 8)
+        with pytest.raises(ValueError, match="power of two"):
+            decode_attention(q, k, _tokens_last(codes), table, lens, v_qparams=qp, v_tokens_last=True)
+
     @pytest.mark.parametrize("bits", [8, 4])
     def test_coded_cache_with_offsets_and_small_steps(self, bits):
         """Rows far from zero, and rows with a tiny range, where the scale and offset terms dominate."""
@@ -481,6 +608,45 @@ class TestDecodeAttentionKernel:
         v_codes, v_qp, v_values = _coded(v, bits)
         _assert_close(decode_attention(q, k_codes, v_codes, table, lens, k_qparams=k_qp, v_qparams=v_qp),
                       decode_attention_reference(q, k_values, v_values, table, lens))
+
+    @requires_tokens_last
+    @requires_gpu
+    @pytest.mark.parametrize("bits", [8, 4])
+    def test_long_context_tokens_last_v(self, bits):
+        from triton_kernels.decode_attention import decode_attention
+
+        q, k, v, table, lens = _case(1, 32, 8, 128, [100_000], 16)
+        k_codes, k_qp, k_values = _coded(k, 8)
+        v_codes, v_qp, v_values = _coded(v, bits)
+        out = decode_attention(q, k_codes, _tokens_last(v_codes), table, lens, k_qparams=k_qp, v_qparams=v_qp,
+                               v_tokens_last=True)
+        _assert_close(out, decode_attention_reference(q, k_values, v_values, table, lens))
+
+    @requires_tokens_last
+    @requires_gpu
+    def test_tokens_last_offsets_past_2_31_bytes(self):
+        from triton_kernels.decode_attention import decode_attention
+
+        if torch.cuda.mem_get_info()[0] < 16 * 2**30:
+            pytest.skip("needs 16 GB of free GPU memory")
+        torch.manual_seed(0)
+        num_blocks, block_size, HK, D = 150_000, 16, 8, 128               # 2.46e9 bytes per cache
+        first, count = 140_000, 64                                        # byte 2^31 is in block 131072
+        k = torch.zeros(num_blocks, block_size, HK, D, device="cuda", dtype=torch.int8)
+        v = torch.zeros(num_blocks, HK, D, block_size, device="cuda", dtype=torch.int8)
+        k_qp = torch.zeros(num_blocks, block_size, HK, 2, device="cuda", dtype=torch.float16)
+        v_qp = torch.zeros_like(k_qp)
+        used = slice(first, first + count)
+        rows = torch.randn(2, count, block_size, HK, D, device="cuda", dtype=torch.float16)
+        k_codes, k_qp[used], k_values = _coded(rows[0], 8)
+        v_codes, v_qp[used], v_values = _coded(rows[1], 8)
+        k[used], v[used] = k_codes, _tokens_last(v_codes)
+        q = torch.randn(1, 32, D, device="cuda", dtype=torch.float16)
+        lens = torch.tensor([1000], device="cuda")
+        out = decode_attention(q, k, v, torch.arange(first, first + count, device="cuda").view(1, count), lens,
+                               k_qparams=k_qp, v_qparams=v_qp, v_tokens_last=True)
+        _assert_close(out, decode_attention_reference(q, k_values, v_values,
+                                                      torch.arange(count, device="cuda").view(1, count), lens))
 
     @requires_gpu
     @pytest.mark.parametrize("band", [32, 64])

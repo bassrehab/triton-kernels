@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 import torch
 
+triton = pytest.importorskip("triton")
+
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Triton kernels require a GPU"
 )
@@ -76,3 +78,10 @@ def test_decode_attention_smoke():
                                   k_qparams=k_qparams, v_qparams=v_qparams)
     assert torch.isfinite(coded).all()
     assert (coded.float() - ref).abs().max() < 0.3
+
+    # The same codes with V stored tokens last: the same answer, up to the 15-bit rounding.
+    if tuple(int(x) for x in triton.__version__.split(".")[:2]) < (3, 3):
+        return                                                            # the layout needs Triton 3.3
+    last = attn.decode_attention(q, k_codes, v_codes.permute(0, 2, 3, 1).contiguous(), block_table, seq_lens,
+                                 k_qparams=k_qparams, v_qparams=v_qparams, v_tokens_last=True)
+    torch.testing.assert_close(last, coded, rtol=1e-2, atol=1e-2)

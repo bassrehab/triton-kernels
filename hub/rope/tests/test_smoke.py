@@ -62,3 +62,13 @@ def test_rope_kv_append_smoke():
     # V is copied, and slots that were not named stay untouched.
     assert torch.equal(v_cache[slots], v)
     assert not k_cache[:8].any() and not k_cache[8 + T:].any()
+
+    # V as 8-bit codes in blocks of 16, in the usual layout and tokens last: the same bytes.
+    k_paged = torch.zeros(4, 16, HK, D, dtype=torch.float16, device="cuda")
+    usual = torch.zeros(4, 16, HK, D, dtype=torch.int8, device="cuda")
+    last = torch.zeros(4, HK, D, 16, dtype=torch.int8, device="cuda")
+    qparams = torch.zeros(4, 16, HK, 2, dtype=torch.float16, device="cuda")
+    qparams_last = torch.zeros_like(qparams)
+    rope.rope_kv_append(q, k, v, cos, sin, k_paged, usual, slots, v_qparams=qparams)
+    rope.rope_kv_append(q, k, v, cos, sin, k_paged, last, slots, v_qparams=qparams_last, v_tokens_last=True)
+    assert usual.any() and torch.equal(last.permute(0, 3, 1, 2), usual) and torch.equal(qparams, qparams_last)
