@@ -311,9 +311,11 @@ def _decode_split_kernel(
                 k_step, k_zero = _load_qparams(KQ, slot, stride_kqs, j * stride_kqh, t_mask)
             if K_BITS == 8:
                 k = tl.load(K + slot[:, None] * stride_ks + j * stride_kh + offs_d[None, :], mask=kv_mask, other=0)
-                # subhadipmitra@, 2026-12-30: an 8-bit K tile never enters a register. It
-                # is copied from global to shared memory and read from there by the tensor
-                # cores, so a coded K stays close to its bandwidth bound.
+                # subhadipmitra@, 2026-12-30: an 8-bit K tile is never converted to FP16. On
+                # A100 it is copied from global to shared memory without going through
+                # registers (cp.async), then loaded from there into registers, where the
+                # matrix instruction (mma.sync) takes its inputs. With no conversion in
+                # between, a coded K stays close to its bandwidth bound.
                 q_code = _digits_dot_codes(q_hi, q_lo, tl.trans(k))
             else:
                 k_even, k_odd16 = _load_nibbles(K, slot, stride_ks, j * stride_kh + K_BAND, t_mask,
@@ -324,7 +326,7 @@ def _decode_split_kernel(
             if K_BAND > 0:
                 # subhadipmitra@, 2026-12-30: the band is a second, narrow product with its
                 # own step and zero. Its bytes are the first of the row and are 8-bit
-                # codes, so like an 8-bit K tile they go to the tensor cores as stored.
+                # codes, so like an 8-bit K tile they need no unpacking or conversion.
                 kw = tl.load(K + slot[:, None] * stride_ks + j * stride_kh + offs_w[None, :],
                              mask=t_mask[:, None], other=0)
                 qk += (_digits_dot_codes(qw_hi, qw_lo, tl.trans(kw)) * kw_step[None, :]
@@ -359,8 +361,8 @@ def _decode_split_kernel(
             # Triton fetches them from shared memory one at a time. On A100 that gather, not
             # the digit arithmetic around it, is most of the gap to the bandwidth bound.
             # subhadipmitra@, 2027-01-02: V_TLAST removes that gather. The tokens of a block
-            # are then the contiguous dim, so the bytes go from global to shared memory to
-            # the tensor cores as stored, as a coded K does.
+            # are then the contiguous dim, as the head dim is for K, so the bytes are loaded
+            # from shared memory into registers with wide loads, not one at a time.
             if V_TLAST:
                 # One table entry per block, not per token: chunks start on a block boundary.
                 t_blk = t0 + tl.arange(0, BLOCK_T // BLOCK_SIZE) * BLOCK_SIZE

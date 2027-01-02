@@ -307,8 +307,10 @@ This is three models and one metric.
    November 2026) published it as *affine folding*. See [Related work](#related-work).
 2. **Codes stay integers.** A100 tensor cores multiply signed 8-bit integers. The query, and
    later the attention weights, are rounded to 15 bits and split into two 7-bit digits, so
-   each product is two integer products. An 8-bit K tile then goes from global memory to
-   shared memory to the tensor cores without entering a register. Converting codes to FP16
+   each product is two integer products. On the A100 an 8-bit K tile is copied from global to
+   shared memory without going through registers (`cp.async`). The matrix instruction
+   (`mma.sync`) takes its inputs from registers, so the codes are then loaded from shared
+   memory into registers. What they skip is the conversion to FP16. Converting codes to FP16
    first was the obvious design and was measured: 0.75x of FP16 speed for 8-bit and 1.01x
    for 4-bit, against 1.11x for both with integer products on the same point.
 3. **4-bit codes are unpacked with masks, not shifts.** The low nibble is `byte & 0x0F`.
@@ -322,7 +324,7 @@ This is three models and one metric.
    queries bounds the kernel's own error at 1e-3 on outputs of order 1, the same size as the
    rounding of an FP16 output.
 5. **A band is one more narrow product.** The band's bytes are 8-bit codes at the start of
-   the row, so they reach the tensor cores as stored, like an 8-bit K tile, and add
+   the row, so like an 8-bit K tile they need no unpacking or conversion, and they add
    `band_step_t * (q_band . code_t) + band_zero_t * sum(q_band)` to the score. Which query
    elements meet the band is index arithmetic on the pairing convention, done once per
    program. The 4-bit part gets a tile of its own width, and the four qparams of a row
@@ -422,8 +424,8 @@ out = decode_attention(q, k_codes, v_last, block_table, seq_lens, max_seq_len=10
 
 The same codes in another order: inside each block, the bytes of one element for
 consecutive tokens sit next to each other. The product for V contracts over tokens, so
-this is the order the tensor cores want, and the bytes go from global memory to shared
-memory to the tensor cores without the single-byte loads described
+this is the order the tensor cores want: the bytes are loaded from shared memory into
+registers with wide loads, without the single-byte loads described
 [below](#why-it-is-not-4x-faster). Memory, step and zero, and accuracy do not change.
 `rope_kv_append(..., v_tokens_last=True)` writes this layout directly.
 
