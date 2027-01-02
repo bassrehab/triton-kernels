@@ -43,6 +43,17 @@ cos, sin = rope.rope_cos_sin(positions, rotary_dim=D, base=500000.0)
 q_rot = rope.rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=positions)
 ```
 
+`rope_cos_sin` builds the standard tables from a base. Models that scale their frequencies
+(Llama 3.1 and 3.2 with `rope_type: llama3`, YaRN models) need tables built from the model's
+own frequencies; tables from the base alone do not raise an error and broke Llama-3.1-8B at
+32,768 tokens:
+
+```python
+inv_freq = model.model.rotary_emb.inv_freq.double()              # Hugging Face Llama-style models
+angles = positions.double()[:, None] * inv_freq[None, :]
+cos, sin = angles.cos().float(), angles.sin().float()
+```
+
 ## Writing a quantized cache
 
 ```python

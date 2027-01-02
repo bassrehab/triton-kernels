@@ -138,6 +138,30 @@ A banded K is slower than FP16 with one sequence on GQA shapes, and on Triton 3.
 no faster than FP16 with eight. It buys memory, not speed. This is three models and one metric. Details:
 <https://github.com/bassrehab/triton-kernels/blob/main/docs/decode_attention.md#accuracy-on-a-model>.
 
+**In a model.** Llama-3.1-8B on an A100, decoding one token at a time with this kernel and
+`bassrehab/rope`'s `rope_kv_append` in every layer and the rest of the model in PyTorch
+(Triton 3.9.0). Each cache format gets the same 56 GiB, at 32,768 tokens of context:
+
+| Cache | Sequences that fit | Tokens per second | Perplexity vs the model |
+|---|---|---|---|
+| FP16, PyTorch attention | 14 | 134 | 1.000x |
+| FP16 | 14 | 286 | 1.000x |
+| 8-bit K, 4-bit V | 35 | 452 | 1.003-1.007x |
+| 4-bit K with a band of 64, 4-bit V | 41 | 451 | 1.007-1.008x |
+| 4-bit K with a band of 32, 4-bit V | 45 | 460 | 1.013x |
+
+- With the kernels in the loop, perplexity lands within 0.3 points of the emulated table
+  above, and stays there at 32,768 tokens.
+- At equal batch the format barely changes the time per token: a Python decode loop spends
+  about 27 ms a step outside attention, and the format only shows (1.16x for 8-bit K with
+  4-bit V) at 8 sequences and 32,768 tokens. The gain is in how many sequences fit.
+- On Triton 3.0.0 the same run gives 280 tokens per second for FP16, 394 for 8-bit K with
+  4-bit V, and 356 for either band.
+- Pass the model's own rotation tables to `rope_kv_append`. Llama 3.1 scales its slow
+  frequencies, and tables built from `rope_theta` alone break it at long context.
+
+Details: <https://github.com/bassrehab/triton-kernels/blob/main/docs/decode_attention.md#in-a-model>.
+
 ## Supported hardware
 
 | Backend | Status |

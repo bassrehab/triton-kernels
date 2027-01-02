@@ -25,6 +25,12 @@ A banded 4-bit K, which keeps its 32 or 64 slowest-rotating elements at 8 bits, 
 with a band of 64 it is level with 8-bit K, in 3.0x less memory than FP16 against 2.6x. See
 [Accuracy on a model](#accuracy-on-a-model) before choosing a format.
 
+**In a model the gain is capacity.** With both kernels inside Llama-3.1-8B, a Python
+decode loop takes about 27 ms a token whatever the cache holds, so at equal batch the
+format rarely shows. At equal memory it does: 56 GiB of cache at 32,768 tokens holds 14
+sequences in FP16 and 35 as 8-bit K with 4-bit V, which decode 1.58x the tokens per
+second at 0.3-0.7% of perplexity. See [In a model](#in-a-model).
+
 Everything here was measured on two software stacks, and each number says which:
 Triton 3.0.0 with PyTorch 2.4.1, and Triton 3.9.0 with PyTorch 2.16.0, which is what
 `pip install torch` gave in December 2026. See [Triton versions](#triton-versions).
@@ -221,7 +227,8 @@ second half of each window scored. Every attention layer reads K and V after a r
 through the format, with K quantized after the rotary embedding, as `rope_kv_append` stores
 it. The round trip is the PyTorch reference of the format (`quantize_kv_reference`,
 `dequantize_kv_reference`) inside a Hugging Face model on a laptop. The Triton kernel is
-not in this loop; the tests bound its own error separately.
+not in this loop. [In a model](#in-a-model) repeats the measurement with both kernels in
+the loop, on an A100, and lands within 0.3 points of every figure here.
 
 Perplexity relative to the same model in floating point:
 
@@ -268,7 +275,8 @@ giving half the row 8 bits.
 
 **Longer context does not change the picture.** Qwen2.5-1.5B in 4,096-token windows
 (24,576 scored tokens): 8-bit K and V 1.008x, 8-bit K with 4-bit V 1.017x, and plain 4-bit
-K broken as before. The banded formats were measured at 1,024 tokens only.
+K broken as before. With the kernels in the loop it holds to 32,768 tokens, banded
+formats included: see [In a model](#in-a-model).
 
 The speedups quoted for "a 4-bit cache" on this page are for K and V both in plain 4 bits.
 They measure the kernel, not a configuration to deploy.
@@ -422,6 +430,154 @@ of that were slower in Triton 3.0 (the better one took 0.77 ms against 0.61 ms f
 and its 4-bit form crashed the compiler at tiles of 128 tokens or more, so the cache keeps
 one layout.
 
+## In a model
+
+Everything above times one call. `benchmarks/bench_decode_in_model.py` runs both kernels
+inside Llama-3.1-8B and Qwen2.5-1.5B. It unrolls the Hugging Face model one token at a
+time, and in every layer `rope_kv_append` writes the new token's K and V in the cache's
+format and `decode_attention` reads the cache back. The rest of a layer (projections,
+norms, MLP) is the model's own PyTorch modules, called from Python.
+
+The baseline, "PyTorch loop" below, is the same loop over a contiguous FP16 cache with two
+`torch.matmul` calls and the KV heads not expanded: PyTorch on its best layout.
+
+All of it is on an A100 with Triton 3.9.0 and PyTorch 2.16.0, except where a row says
+Triton 3.0.0. Llama-3.1-8B has FP16 weights. Qwen2.5-1.5B has FP32 weights in the
+1,024-token windows and FP16 weights everywhere else.
+
+### Accuracy with the kernels in the loop
+
+The same measurement as [Accuracy on a model](#accuracy-on-a-model), but every token is
+written by `rope_kv_append` and read by `decode_attention`. Perplexity is relative to the
+model's own forward pass over the same tokens. "Emulated" repeats the laptop figure.
+
+| K format | V format | Llama-3.1-8B | Emulated | Qwen2.5-1.5B | Emulated |
+|---|---|---|---|---|---|
+| FP16 | FP16 | 1.000x | | 1.000x | |
+| 8-bit | 8-bit | 1.000x | 1.000x | 1.008x | 1.008x |
+| 8-bit | 4-bit | 1.006x | 1.007x | 1.018x | 1.018x |
+| 4-bit, band of 64 | 4-bit | 1.007x | 1.009x | 1.015x | 1.012x |
+| 4-bit, band of 32 | 4-bit | 1.027x | 1.027x | 1.018x | 1.018x |
+| 4-bit | 4-bit | 1.044x | 1.043x | 2,600x (broken) | 2,600x (broken) |
+
+Scored tokens: 15,360 for Llama-3.1-8B and 30,720 for Qwen2.5-1.5B.
+
+- **The emulation was right.** The kernels land within 0.3 points of it on every format.
+- **FP16 through the kernels is the model.** Same perplexity to four digits, and the same
+  next token on 99.8% (Llama-3.1-8B) and 99.9% (Qwen2.5-1.5B) of positions.
+
+**Long context.** The prefix comes from the model's own forward pass and is loaded into
+the cache with `quantize_kv`; the last 256 tokens of each sequence are then decoded
+through both kernels. Perplexity of those tokens, relative to the model's own:
+
+| Model | Context | 8-bit K, 8-bit V | 8-bit K, 4-bit V | Band of 64 | Band of 32 | Plain 4-bit |
+|---|---|---|---|---|---|---|
+| Llama-3.1-8B, 8 sequences | 4,096 | 1.000x | 1.002x | 1.003-1.004x | 1.034x | 1.047x |
+| | 16,384 | 1.000x | 1.001x | 1.006-1.008x | 1.015x | 1.022x |
+| | 32,768 | 1.001x | 1.005x | 1.006-1.008x | 1.017x | 1.029x |
+| Qwen2.5-1.5B, 32 sequences | 4,096 | 1.012x | 1.020x | 1.012x | 1.015-1.017x | broken |
+| | 16,384 | 1.006x | 1.010x | 1.009x | 1.013-1.016x | broken |
+| | 32,768 | 1.008x | 1.014-1.016x | 1.010x | 1.012-1.013x | broken |
+
+That is 2,048 scored tokens per Llama point and 8,192 per Qwen point, so read it as "no
+worse at 32k than at 1k", not to the third digit. FP16 through the kernels is 1.000x at
+every point.
+
+**The noise floor.** The attention weights are rounded relative to the largest weight in
+their tile, so the tile size the autotuner picks changes the result slightly, and every
+decoded token is quantized again on its way into the cache, which amplifies that. With
+each of the 8 configs pinned in turn (Llama-3.1-8B, 4,096 tokens, 2,048 scored), perplexity
+spans 0.2-0.4 points for three of the coded formats and 0.8 points for a band of 32.
+Configs with the same tile size give the same result. Ranges in the table above are two
+passes of the same run.
+
+### Time per decode step
+
+Llama-3.1-8B, milliseconds for one step in which every sequence gains a token. Two passes.
+
+| Context | Sequences | PyTorch loop | FP16 | 8-bit K, 4-bit V | Band of 64 | Plain 4-bit |
+|---|---|---|---|---|---|---|
+| 4,096 | 1 | 33.8-34.3 | 27.1-27.2 | 27.6-27.9 | 27.9-28.1 | 27.6-27.8 |
+| 32,768 | 1 | 33.4-34.1 | 27.1-27.4 | 28.1-28.3 | 28.1 | 27.9-28.0 |
+| 4,096 | 8 | 34.3-34.9 | 27.8-28.0 | 28.6-28.7 | 28.9-29.5 | 28.7-28.8 |
+| 16,384 | 8 | 39.8 | 28.0-28.2 | 28.5-28.6 | 28.8-28.9 | 28.5-28.7 |
+| 32,768 | 8 | 64.1 | 34.6-34.7 | 29.8-29.9 | 30.9-31.0 | 28.8-29.0 |
+
+- **Against the PyTorch loop the kernels are 1.2-1.9x faster per step.** 1.23-1.26x in
+  the small cases, where the gain is the fused append (5 ms for 32 layers against 10 ms),
+  and 1.85x with 8 sequences at 32,768 tokens. On Qwen2.5-1.5B with 32 sequences at 32,768
+  tokens it is 2.5x (25.3-25.6 ms against 62.9-63.1 ms).
+- **The loop is bound by Python, not by the GPU.** A step never takes less than about
+  27 ms for 32 layers, 0.85 ms a layer, whatever the cache holds: 18-19 ms in the model's
+  other modules, 5 ms in the append calls, and the rest in launching attention.
+- **So the cache format does not change the step time until attention is larger than
+  that floor.** In four of the five rows a coded cache is 1-6% slower than FP16: its append
+  costs 0.3 ms more per step and its reads are launch-bound. Only at 8 sequences and
+  32,768 tokens does the format show: 1.16x for 8-bit K with 4-bit V, 1.12x for a band of
+  64, 1.11x for a band of 32 and 1.20x for plain 4-bit. Qwen2.5-1.5B has a quarter of the
+  KV heads and never gets there: 25-26 ms a step in every format, up to 32 sequences at
+  32,768 tokens.
+- **The per-call numbers carry over.** With attention timed by itself inside the loop at
+  that point, FP16 takes 24.3 ms for 32 layers and 8-bit K with 4-bit V takes 19.9 ms:
+  1.22x, inside the 1.19-1.32x measured per call.
+
+**Triton 3.0.0** (with PyTorch 2.4.1, one pass). The floor is lower, because launches
+cost less: 25.6-27.2 ms a step in the small cases, against 27.0-29.5. The format shows
+less: at 8 sequences and 32,768 tokens FP16 takes 35.2 ms, 8-bit K with 4-bit V 31.9 ms
+(1.10x), a band of 64 34.9 ms (1.01x), a band of 32 36.9 ms (0.95x) and plain 4-bit
+33.4 ms (1.05x). The PyTorch loop takes 65.1 ms there.
+
+### What the smaller cache buys
+
+Sequences. Each format gets the same 56 GiB of KV cache, which is what an 80 GB A100
+has left beside 15 GiB of Llama-3.1-8B weights with some headroom (peak allocation was
+70-71 GiB in every run). All of them decode together, at 32,768 tokens of context:
+
+| Cache | Sequences | Step | Tokens per second | Against FP16 | Perplexity vs model |
+|---|---|---|---|---|---|
+| PyTorch loop, FP16 | 14 | 104.7-104.8 ms | 134 | 0.47x | 1.000x |
+| FP16 | 14 | 48.8-49.0 ms | 286-287 | 1.00x | 1.000x |
+| 8-bit K, 8-bit V | 27 | 67.0-67.1 ms | 402-403 | 1.40-1.41x | 1.001x |
+| 8-bit K, 4-bit V | 35 | 77.3-77.4 ms | 452-453 | 1.58x | 1.003-1.007x |
+| 4-bit K with a band of 64, 4-bit V | 41 | 90.8-91.0 ms | 450-452 | 1.57x | 1.007-1.008x |
+| 4-bit K with a band of 32, 4-bit V | 45 | 97.7 ms | 460-461 | 1.61x | 1.013x |
+| 4-bit K, 4-bit V | 52 | 95.1-95.3 ms | 546-547 | 1.91x | 1.026-1.030x |
+
+- **8-bit K with 4-bit V holds 2.5x the sequences and decodes 1.58x the tokens per
+  second**, for 0.3-0.7% of perplexity. This is where a coded cache pays: at equal batch
+  the step time barely moves, and at equal memory the batch is 2.5x larger.
+- **Throughput grows less than the batch.** With the memory full the step is bound by the
+  GPU, and a byte of codes takes longer to read than a byte of FP16: 56 GiB of FP16 is
+  read in 38 ms a step, 55 GiB of 8-bit K with 4-bit V in 67 ms.
+- **A band holds more sequences than 8-bit K, and at this context decodes no more
+  tokens.** 41 or 45 sequences against 35, at the same 450-460 tokens per second. Choose
+  it when the count of sequences is what matters.
+- **The other sizes agree.** At 8,192 tokens (one pass): FP16 holds 56 sequences at 1,136
+  tokens per second; 8-bit K with 4-bit V 143 at 1,585 (1.39x); a band of 64 166 at 1,696
+  (1.49x); a band of 32 183 at 1,524 (1.34x); the PyTorch loop 56 at 556. On Qwen2.5-1.5B
+  at 32,768 tokens (one pass): FP16 64 sequences at 1,586; 8-bit K with 4-bit V 163 at
+  2,266 (1.43x); a band of 64 190 at 2,392 (1.51x); the PyTorch loop 64 at 542.
+
+**Triton 3.0.0** (one pass, 32,768 tokens, the same sequence counts). FP16 decodes 280
+tokens per second; 8-bit K with 4-bit V 394 (1.41x); a band of 64 356 (1.27x); a band of
+32 356 (1.27x); plain 4-bit 489 (1.75x). A band reads more slowly on Triton 3.0.0, so
+there it decodes fewer tokens than 8-bit K with 4-bit V while holding more sequences.
+
+### Reading these numbers
+
+- **It is a Python loop.** An engine that spends less than 0.85 ms a layer outside
+  attention would see the format earlier, at smaller batches and shorter contexts. This
+  harness shows what a direct integration gets.
+- **Teacher-forced, on WikiText-2.** No sampling, no task metric. A batch in the capacity
+  runs repeats 4 distinct sequences.
+- **Blocks are allocated in order**, one run of consecutive blocks per sequence. The
+  per-call benchmarks above use scattered pages.
+- **The rotation tables come from the model.** Llama 3.1 divides its slow frequencies by
+  8, and tables built from `rope_theta` alone are wrong for it: 0.3% of perplexity over
+  1,024 tokens, and a broken model at 32,768. The kernels take the tables as an input, so
+  they need nothing for this; the caller has to pass the model's own. The band is still
+  the last pairs, which that scaling only makes slower.
+
 ## Correctness
 
 `tests/test_decode_attention.py` checks the kernel against a PyTorch reference that uses
@@ -435,9 +591,9 @@ measure the kernel and not the quantizer. They cover every pairing of FP16, 8-bi
 for K and V, tokens with their own offsets and ranges from 1e-3 to 3, head dims of 16 and
 32, BF16 queries, and a sequence whose every block id is invalid.
 
-All 73 tests pass on A100, on Triton 3.0.0 with PyTorch 2.4.1 and on Triton 3.9.0 with
-PyTorch 2.4.1 and 2.16.0. 66 of them also run without a GPU. A 74th checks that the Hub
-copy of the kernel matches the source.
+All 127 tests pass on A100, on Triton 3.0.0 with PyTorch 2.4.1 and on Triton 3.9.0 with
+PyTorch 2.16.0. 115 of them also run without a GPU. One of them checks that the Hub copy
+of the kernel matches the source.
 
 ```bash
 pytest tests/test_decode_attention.py -v                      # GPU
@@ -462,6 +618,19 @@ python benchmarks/roofline/decode_attention_roofline.py --formats --batch 8 \
 
 The FlashAttention column needs `pip install flash-attn`; without it the column reads "n/a".
 
+The runs inside a model need `pip install transformers datasets` and access to the weights:
+
+```bash
+M=meta-llama/Llama-3.1-8B
+python benchmarks/bench_decode_in_model.py windows --model $M --out windows.json
+python benchmarks/bench_decode_in_model.py long --model $M --batches 8,1 --out long.json
+python benchmarks/bench_decode_in_model.py long --model $M --batches 8,1 --backend torch --out long_torch.json
+python benchmarks/bench_decode_in_model.py capacity --model $M --contexts 32768 --kv-gib 56 --out capacity.json
+```
+
+`--backend reference` runs the same loop on the PyTorch references of both kernels, which
+needs no GPU and is how the harness itself was checked.
+
 ## Limitations and future work
 
 - **Coded caches are instruction-bound.** A 4-bit cache runs at about a third of its
@@ -473,9 +642,14 @@ The FlashAttention column needs `pip install flash-attn`; without it the column 
   It buys memory, not speed.
 - **The band assumes a fully rotated head** with the standard frequencies, where the last
   pairs turn slowest. A partly rotated head (gpt-neox-20b) cannot use it.
-- **Accuracy is measured on three models**, by emulating the format in PyTorch, with
-  perplexity on one dataset. The banded formats were measured at a 1,024-token context
-  only. No task metric, and no model larger than 8B.
+- **Accuracy is measured on three models**, with perplexity on one dataset: all three by
+  emulating the format in PyTorch, and two of them again with the kernels in the loop, up
+  to 32,768 tokens. No task metric, and no model larger than 8B.
+- **In a Python decode loop the format does not change the time per token** until
+  attention outgrows the loop's own overhead. What it changes is how many sequences fit:
+  see [In a model](#in-a-model).
+- **No serving engine.** The model runs are a harness around Hugging Face modules, not
+  vLLM or another engine, and the cache's blocks are allocated in order.
 - **Writing a coded cache**: `rope_kv_append` writes this format directly, bit for bit
   what `quantize_kv` gives on an FP16 cache. See [rope.md](rope.md#writing-a-quantized-cache).
 - **Tuning noise with one sequence.** In one run the autotuner picked a config that took
