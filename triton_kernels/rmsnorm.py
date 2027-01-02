@@ -94,6 +94,12 @@ def _rmsnorm_kernel(
         tl.store(Y + cols, y, mask=mask)
 
 
+def _flatten_rows(x: torch.Tensor) -> torch.Tensor:
+    # Kernels take a row stride but address consecutive hidden elements.
+    rows = x.reshape(-1, x.shape[-1])
+    return rows if rows.stride(1) == 1 else rows.contiguous()
+
+
 def rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -124,7 +130,7 @@ def rmsnorm(
     # Flatten batch dimensions for kernel launch
     original_shape = x.shape
     hidden_dim = x.shape[-1]
-    x_flat = x.view(-1, hidden_dim)
+    x_flat = _flatten_rows(x)
     num_rows = x_flat.shape[0]
 
     # Allocate output
@@ -139,7 +145,7 @@ def rmsnorm(
     _rmsnorm_kernel[(num_rows,)](
         x_flat,
         y_flat,
-        weight,
+        weight.contiguous(),
         x_flat.stride(0),
         y_flat.stride(0),
         hidden_dim,
@@ -285,8 +291,8 @@ def rmsnorm_residual_fused(
     # Flatten batch dimensions for kernel launch
     original_shape = x.shape
     hidden_dim = x.shape[-1]
-    x_flat = x.view(-1, hidden_dim)
-    residual_flat = residual.view(-1, hidden_dim)
+    x_flat = _flatten_rows(x)
+    residual_flat = _flatten_rows(residual)
     num_rows = x_flat.shape[0]
 
     # Allocate output
@@ -300,7 +306,7 @@ def rmsnorm_residual_fused(
         x_flat,
         residual_flat,
         y_flat,
-        weight,
+        weight.contiguous(),
         x_flat.stride(0),
         residual_flat.stride(0),
         y_flat.stride(0),
