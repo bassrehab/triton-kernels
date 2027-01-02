@@ -640,8 +640,9 @@ def decode_attention(
         The V cache holds codes in the layout (num_blocks, kv_heads, bytes, block_size),
         which is `v_codes.permute(0, 2, 3, 1).contiguous()` of the usual one; the other
         arguments, `v_qparams` included, do not change. Needs a block size that is a power
-        of two up to 32. On A100 with Triton 3.9.0 it reads 1.10-1.30x faster with 8 or more
-        sequences. Needs Triton 3.3 or later.
+        of two up to 32. With an 8-bit K cache it reads 1.20-1.34x faster on A100 (Triton
+        3.9.0, 8 sequences, 32,768 or more tokens); short contexts can be slower. Needs
+        Triton 3.3 or later.
 
     Returns
     -------

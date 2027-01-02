@@ -161,6 +161,44 @@ the end of the row. `decode_attention` takes the same `interleaved` flag to read
   the band. The band is defined by rotation speed, and elements past the rotary dim do not
   rotate at all.
 
+### V with tokens last
+
+`decode_attention` reads coded V faster on Triton 3.3 and later when each block stores the
+bytes of one element for consecutive tokens next to each other: see
+[decode_attention.md](decode_attention.md#v-with-tokens-last). `rope_kv_append` writes that
+layout when asked:
+
+```python
+num_blocks, block_size = 64, 16
+k_cache = torch.zeros(num_blocks, block_size, kv_heads, D, device="cuda", dtype=torch.int8)         # 8-bit K, as usual
+v_cache = torch.zeros(num_blocks, kv_heads, D // 2, block_size, device="cuda", dtype=torch.uint8)   # 4-bit V, tokens last
+k_qparams = torch.zeros(num_blocks, block_size, kv_heads, 2, device="cuda", dtype=torch.float16)
+v_qparams = torch.zeros_like(k_qparams)
+
+q_rot = rope_kv_append(q, k, v, cos, sin, k_cache, v_cache, slot_mapping=positions,
+                       k_qparams=k_qparams, v_qparams=v_qparams, v_tokens_last=True)
+```
+
+Both caches must be paged, and V must be codes. The bytes, steps and zeros are the same as in
+the usual layout, only placed differently. Any block size works, and any Triton version can
+write it, but only 3.3 and later can read it.
+
+A token's V row is now spread over its block, so it is stored a byte at a time and the
+append costs more. A100, Triton 3.9.0, 8-bit K, blocks of 16 tokens, two passes.
+Tokens-last time divided by usual time:
+
+| Shape (Q / KV heads) | Tokens | 8-bit V | 4-bit V |
+|---|---|---|---|
+| llama3-8b (32 / 8) | 4,096 | 1.21-1.22x | 1.04x |
+| llama3-8b (32 / 8) | 32,768 | 1.25-1.26x | 1.04x |
+| llama2-7b (32 / 32) | 4,096 | 1.76-1.77x | 1.28-1.29x |
+| llama2-7b (32 / 32) | 32,768 | 1.90x | 1.35-1.36x |
+
+Up to 64 tokens, which is what a decode step appends, the call is launch-bound: between
+0.01 ms faster and 0.01 ms slower, and inside Llama-3.1-8B about 0.1-0.2 ms more over all 32
+layers. The faster read is worth far more at long context: 13 ms a step there with 35
+sequences at 32,768 tokens.
+
 ### Cost of quantizing on append
 
 A100-SXM4-80GB, Triton 3.0.0 with PyTorch 2.4.1, random slots. Ratios are FP16 append time
@@ -291,8 +329,14 @@ reading the same cache back through `decode_attention`. Rows chosen to stress it
 included: all-positive rows next to masked padding, rows a few FP16 subnormals wide, and
 rows whose step rounds to zero.
 
-All 88 tests pass on A100, on Triton 3.0.0 with PyTorch 2.4.1 and on Triton 3.9.0 with
-PyTorch 2.4.1 and 2.16.0. 80 of them also run without a GPU.
+Rotated queries are compared within a tolerance and cache contents exactly. The compiler
+may fuse either product of a rotation into the addition, and which one can change with the
+autotune config: on A100 about 1 query value in 15,000 then differs in its last one or two
+bits. Codes, steps and zeros were identical under every config.
+
+All 126 tests pass on A100 with Triton 3.9.0 and PyTorch 2.16.0; 118 of them also run without
+a GPU. On Triton 3.0.0 with PyTorch 2.4.1, 124 pass and 2 are skipped, because they read V
+tokens last through `decode_attention`, which needs Triton 3.3.
 
 ```bash
 pytest tests/test_rope.py -v                      # GPU
@@ -307,6 +351,7 @@ nothing, so every kernel test fails.
 ```bash
 python benchmarks/bench_rope.py
 python benchmarks/bench_rope.py --coded            # append into 8-bit and 4-bit caches
+python benchmarks/bench_rope.py --tokens-last      # V codes: usual layout vs tokens last
 python benchmarks/roofline/rope_roofline.py --output docs/figures/rope_roofline.png
 ```
 

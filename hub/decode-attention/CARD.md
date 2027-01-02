@@ -28,6 +28,8 @@ formats.
 - **Use 8-bit K with 4-bit V**: 2.6x less memory than FP16, 1.19-1.32x faster with 8
   sequences at 32k or more tokens, and within 2% of floating-point perplexity on the three
   models measured.
+- **On Triton 3.3 or later, store that V with tokens last** (`v_tokens_last=True`): the same
+  codes in another order, 1.50-1.62x faster than FP16 instead of 1.19-1.32x.
 - **For less memory, use a banded 4-bit K** (`quantize_kv(k, bits=4, band=64)`), which
   keeps the 64 slowest-rotating key elements at 8 bits: 3.0x less memory, 1.13-1.26x
   faster, and the same accuracy. A band of 32 is 3.3x less memory and loses up to 3%.
@@ -71,15 +73,23 @@ out = attn.decode_attention(q, k_codes, v_codes, block_table, seq_lens, max_seq_
                             k_qparams=k_qparams, v_qparams=v_qparams)
 ```
 
-[`bassrehab/rope`](https://huggingface.co/kernels/bassrehab/rope) writes this format directly:
-its `rope_kv_append` takes the same `k_qparams` and `v_qparams` and stores rotated K and V
-as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
+Faster on Triton 3.3 or later: the same V codes with tokens last inside each block.
+
+```python
+v_last = v_codes.permute(0, 2, 3, 1).contiguous()          # (blocks, kv_heads, bytes, block_size)
+out = attn.decode_attention(q, k_codes, v_last, block_table, seq_lens, max_seq_len=1024,
+                            k_qparams=k_qparams, v_qparams=v_qparams, v_tokens_last=True)
+```
+
+[`bassrehab/rope`](https://huggingface.co/kernels/bassrehab/rope) writes these formats directly:
+its `rope_kv_append` takes the same `k_qparams`, `v_qparams` and `v_tokens_last` and stores
+rotated K and V as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
 
 ## Public API
 
 | Symbol | Purpose |
 |--------|---------|
-| `decode_attention(q, k_cache, v_cache, block_table, seq_lens, scale=None, max_seq_len=None, num_splits=None, k_qparams=None, v_qparams=None)` | One query per sequence over that sequence's cache. Returns `(B, q_heads, D)`. |
+| `decode_attention(q, k_cache, v_cache, block_table, seq_lens, scale=None, max_seq_len=None, num_splits=None, k_qparams=None, v_qparams=None, interleaved=False, v_tokens_last=False)` | One query per sequence over that sequence's cache. Returns `(B, q_heads, D)`. |
 | `quantize_kv(cache, bits=4, band=0, interleaved=False)` | Quantize a K or V cache to 8-bit or 4-bit codes. `band=32` or `64` keeps that many slow-rotating K elements at 8 bits. Returns `(codes, qparams)`. |
 
 ## Conventions and layouts
@@ -101,6 +111,10 @@ as codes, bit for bit what `quantize_kv` gives on an FP16 cache.
   band's 8-bit codes come first, then the other elements as 4-bit codes. Pass
   `interleaved=True` to `quantize_kv` and `decode_attention` if the rotary embedding pairs
   elements `(2i, 2i + 1)`; the default is `(i, i + D / 2)`, as in Hugging Face models.
+- **V with tokens last** (`v_tokens_last=True`): codes of shape
+  `(num_blocks, kv_heads, bytes, block_size)`; `v_qparams` keeps its usual shape. Needs coded V,
+  a block size that is a power of two up to 32, and Triton 3.3 or later. Below that the call
+  raises an error, because Triton 3.0 and 3.1 can abort while compiling this layout.
 - The 8-bit format is linear integer codes, **not FP8**. The kernel cannot read an FP8 cache.
 
 ## What to expect from a coded cache
@@ -138,6 +152,18 @@ A banded K is slower than FP16 with one sequence on GQA shapes, and on Triton 3.
 no faster than FP16 with eight. It buys memory, not speed. This is three models and one metric. Details:
 <https://github.com/bassrehab/triton-kernels/blob/main/docs/decode_attention.md#accuracy-on-a-model>.
 
+**V with tokens last** (same setup, 8 sequences at 32k or more tokens, speedup over FP16):
+
+| Format | Usual layout | Tokens last |
+|---|---|---|
+| 8-bit K, 8-bit V | 1.03-1.18x | 1.37-1.51x |
+| 8-bit K, 4-bit V | 1.19-1.32x | 1.50-1.62x |
+
+With one sequence it is 1.17-1.51x. A 4-bit K, banded or not, gains at most 7% with 8
+sequences and a band of 32 loses up to 7%. At 2,048 tokens on GQA shapes it is slower, by about
+0.01 ms a call. Appending costs 4% more for a long GQA prefill with 4-bit V and about 25% more
+with 8-bit V.
+
 **In a model.** Llama-3.1-8B on an A100, decoding one token at a time with this kernel and
 `bassrehab/rope`'s `rope_kv_append` in every layer and the rest of the model in PyTorch
 (Triton 3.9.0). Each cache format gets the same 56 GiB, at 32,768 tokens of context:
@@ -147,6 +173,7 @@ no faster than FP16 with eight. It buys memory, not speed. This is three models 
 | FP16, PyTorch attention | 14 | 134 | 1.000x |
 | FP16 | 14 | 286 | 1.000x |
 | 8-bit K, 4-bit V | 35 | 452 | 1.003-1.007x |
+| 8-bit K, 4-bit V with tokens last | 35 | 542 | 1.007x |
 | 4-bit K with a band of 64, 4-bit V | 41 | 451 | 1.007-1.008x |
 | 4-bit K with a band of 32, 4-bit V | 45 | 460 | 1.013x |
 
@@ -172,6 +199,7 @@ Details: <https://github.com/bassrehab/triton-kernels/blob/main/docs/decode_atte
 
 ## Status
 
-**Version 1.** Load with `version=1`. Correctness validated on A100 (127/127) on Triton 3.0.0
-and on Triton 3.9.0, including BF16, a 100,000-token context and a cache past 2^31 elements. Source, roofline analysis, and
-writeup: <https://github.com/bassrehab/triton-kernels>.
+**Version 1.** Load with `version=1`. Correctness validated on A100: 176/176 tests on
+Triton 3.9.0, and 128 on Triton 3.0.0, where the other 48 need `v_tokens_last`. That includes
+BF16, a 100,000-token context and a cache past 2^31 elements. `v_tokens_last` is a new optional
+argument; existing calls are unchanged. Source, roofline analysis, and writeup: <https://github.com/bassrehab/triton-kernels>.
