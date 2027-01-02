@@ -46,7 +46,8 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-# name: (K bits, K band, V bits). 0 bits is FP16.
+# name: (K bits, K band, V bits). 0 bits is FP16. A name ending in "tl" is the same format with
+# the V codes stored tokens last (`v_tokens_last`).
 FORMATS: Dict[str, Tuple[int, int, int]] = {
     "fp16": (0, 0, 0),
     "k8v8": (8, 0, 8),
@@ -54,7 +55,11 @@ FORMATS: Dict[str, Tuple[int, int, int]] = {
     "band64": (4, 64, 4),
     "band32": (4, 32, 4),
     "k4v4": (4, 0, 4),
+    "k8v8tl": (8, 0, 8),
+    "k8v4tl": (8, 0, 4),
+    "band64tl": (4, 64, 4),
 }
+DEFAULT_FORMATS = [name for name in FORMATS if not name.endswith("tl")]
 BLOCK_SIZE = 16
 
 
@@ -121,6 +126,7 @@ class PagedCache:
                  device: torch.device, share: Optional["PagedCache"] = None):
         self.fmt, self.B, self.HK, self.D = fmt, B, HK, D
         self.k_bits, self.band, self.v_bits = FORMATS[fmt]
+        self.v_tokens_last = fmt.endswith("tl")
         if share is not None:
             # The first B sequences of an FP16 cache that already exists.
             self.blocks, self.capacity = share.blocks, share.capacity
@@ -133,6 +139,8 @@ class PagedCache:
             for _ in range(layers):
                 k, kq = self._alloc(shape, self.k_bits, self.band, device)
                 v, vq = self._alloc(shape, self.v_bits, 0, device)
+                if self.v_tokens_last:
+                    v = v.view(v.shape[0], HK, v.shape[-1], BLOCK_SIZE)       # still all zeros
                 self.k.append(k), self.kq.append(kq), self.v.append(v), self.vq.append(vq)
         self.table = torch.arange(B * self.blocks, device=device).view(B, self.blocks)
         self.base = torch.arange(B, device=device) * self.capacity
@@ -149,6 +157,22 @@ class PagedCache:
         """The first n tokens of sequence b as (n, kv_heads, width)."""
         return tensor.view(-1, self.HK, tensor.shape[-1])[b * self.capacity: b * self.capacity + n]
 
+    def store(self, name: str, layer: int, b: int, s: int, rows: torch.Tensor) -> None:
+        """Write (n, kv_heads, width) rows as tokens s, s + 1, ... of sequence b into "k", "v", "kq" or "vq".
+
+        s must be the first token of a block.
+        """
+        dst = getattr(self, name)[layer]
+        first = b * self.capacity + s
+        if name != "v" or not self.v_tokens_last:
+            dst.view(-1, self.HK, dst.shape[-1])[first:first + rows.shape[0]] = rows
+            return
+        blocks = -(-rows.shape[0] // BLOCK_SIZE)
+        whole = rows.new_zeros(blocks * BLOCK_SIZE, *rows.shape[1:])
+        whole[:rows.shape[0]] = rows
+        dst[first // BLOCK_SIZE: first // BLOCK_SIZE + blocks] = (
+            whole.view(blocks, BLOCK_SIZE, *rows.shape[1:]).permute(0, 2, 3, 1))
+
     def write_prefix(self, layer: int, b: int, k: torch.Tensor, v: torch.Tensor) -> None:
         """Store FP16 K and V of shape (kv_heads, n, D), as the model's own cache holds them."""
         n = k.shape[1]
@@ -159,14 +183,12 @@ class PagedCache:
         """Quantize the first n tokens of each sequence of an FP16 cache into this one."""
         for layer in range(len(self.k)):
             for b in range(self.B):
-                for src, dst, qp, bits, band in (
-                        (master.k[layer], self.k[layer], self.kq[layer], self.k_bits, self.band),
-                        (master.v[layer], self.v[layer], self.vq[layer], self.v_bits, 0)):
+                for src, name, bits, band in ((master.k[layer], "k", self.k_bits, self.band),
+                                              (master.v[layer], "v", self.v_bits, 0)):
                     for s in range(0, n, chunk):
                         codes, q = quantize(master.rows(src, b, n)[s:s + chunk], bits, band)
-                        self.rows(dst, b, n)[s:s + chunk] = codes
-                        self.rows(qp, b, n)[s:s + chunk] = q
-
+                        self.store(name, layer, b, s, codes)
+                        self.store(name + "q", layer, b, s, q)
 
     def fill(self, master: "PagedCache", n: int, quantize, chunk: int = 32768) -> None:
         """Load the first n tokens of every sequence from an FP16 cache held on another device.
@@ -176,17 +198,16 @@ class PagedCache:
         """
         device = self.k[0].device
         for layer in range(len(self.k)):
-            for src, dst, qp, bits, band in (
-                    (master.k[layer], self.k[layer], self.kq[layer], self.k_bits, self.band),
-                    (master.v[layer], self.v[layer], self.vq[layer], self.v_bits, 0)):
+            for src, name, bits, band in ((master.k[layer], "k", self.k_bits, self.band),
+                                          (master.v[layer], "v", self.v_bits, 0)):
                 for m in range(min(master.B, self.B)):
                     for s in range(0, n, chunk):
                         rows = master.rows(src, m, n)[s:s + chunk].to(device)
                         codes, q = (rows, None) if bits == 0 else quantize(rows, bits, band)
                         for b in range(m, self.B, master.B):
-                            self.rows(dst, b, n)[s:s + chunk] = codes
+                            self.store(name, layer, b, s, codes)
                             if q is not None:
-                                self.rows(qp, b, n)[s:s + chunk] = q
+                                self.store(name + "q", layer, b, s, q)
 
     def nbytes(self) -> int:
         """Bytes allocated for K, V and their scales and offsets."""
@@ -217,10 +238,10 @@ class KernelAttention:
         c = self.cache
         q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
         q_rot = self.append(q, k, v, self.c, self.s, c.k[layer], c.v[layer], self.slots,
-                            k_qparams=c.kq[layer], v_qparams=c.vq[layer])
+                            k_qparams=c.kq[layer], v_qparams=c.vq[layer], v_tokens_last=c.v_tokens_last)
         clock.lap("append")
         out = self.read(q_rot, c.k[layer], c.v[layer], c.table, self.lens, max_seq_len=self.t + 1,
-                        k_qparams=c.kq[layer], v_qparams=c.vq[layer])
+                        k_qparams=c.kq[layer], v_qparams=c.vq[layer], v_tokens_last=c.v_tokens_last)
         clock.lap("attention")
         return out
 
@@ -238,10 +259,13 @@ class ReferenceAttention(KernelAttention):
         from reference.rope_reference import rope_kv_append_coded_reference
         c = self.cache
         q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
-        q_rot, c.k[layer], c.v[layer], c.kq[layer], c.vq[layer] = rope_kv_append_coded_reference(
-            q, k, v, self.c, self.s, c.k[layer], c.v[layer], c.kq[layer], c.vq[layer], self.slots)
+        # The references know one layout; a tokens-last V is turned around them.
+        v_cache = c.v[layer].permute(0, 3, 1, 2).contiguous() if c.v_tokens_last else c.v[layer]
+        q_rot, c.k[layer], v_cache, c.kq[layer], c.vq[layer] = rope_kv_append_coded_reference(
+            q, k, v, self.c, self.s, c.k[layer], v_cache, c.kq[layer], c.vq[layer], self.slots)
+        c.v[layer] = v_cache.permute(0, 2, 3, 1).contiguous() if c.v_tokens_last else v_cache
         kf = c.k[layer] if c.k_bits == 0 else dequantize_kv_reference(c.k[layer], c.kq[layer], c.k_bits, band=c.band)
-        vf = c.v[layer] if c.v_bits == 0 else dequantize_kv_reference(c.v[layer], c.vq[layer], c.v_bits)
+        vf = v_cache if c.v_bits == 0 else dequantize_kv_reference(v_cache, c.vq[layer], c.v_bits)
         return decode_attention_reference(q_rot.float(), kf.float(), vf.float(), c.table, self.lens)
 
 
@@ -582,7 +606,8 @@ def main() -> None:
     p.add_argument("experiment", choices=["windows", "long", "capacity"])
     p.add_argument("--model", required=True)
     p.add_argument("--backend", default="kernel", choices=["kernel", "torch", "reference"])
-    p.add_argument("--formats", default=",".join(FORMATS), type=lambda s: s.split(","))
+    p.add_argument("--formats", default=DEFAULT_FORMATS, type=lambda s: s.split(","),
+                   help="cache formats, of: " + ", ".join(FORMATS))
     p.add_argument("--dtype", default="float16", help="dtype of the model weights")
     p.add_argument("--kv-dtype", default="float16", type=lambda s: getattr(torch, s),
                    help="dtype of the torch baseline's cache (the kernels' FP cache is FP16)")

@@ -14,11 +14,13 @@ A cache of 8-bit or 4-bit codes is timed with `--kv-bits`. The PyTorch baselines
 the dequantized values in FP16, so every variant computes the same attention and only the
 storage differs. `--compare-formats` times the kernel on all three formats side by side.
 `--compare-mixes` does the same for K and V in different formats, including a banded 4-bit K.
+`--compare-layouts` times coded V in the usual layout against the tokens-last one.
 
     python benchmarks/bench_decode_attention.py
     python benchmarks/bench_decode_attention.py --kv-bits 4
     python benchmarks/bench_decode_attention.py --compare-formats
     python benchmarks/bench_decode_attention.py --compare-mixes
+    python benchmarks/bench_decode_attention.py --compare-layouts
     python benchmarks/bench_decode_attention.py --sweep-splits --shapes llama3-8b
 """
 import argparse
@@ -210,6 +212,34 @@ def bench_mixes(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scatter
     return out
 
 
+def bench_layouts(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattered",
+                  dev: str = "cuda") -> Dict[str, Tuple[float, ...]]:
+    """Time each mix with V in the usual layout and tokens last. (ms,) for FP16, else (usual ms, tokens-last ms)."""
+    q, k_cache, v_cache, table, lens = make_case(B, HQ, HK, D, L, layout, dev)
+
+    def coded(cache: torch.Tensor, bits: int, band: int = 0):
+        parts = [quantize_kv(cache[i:i + 8192], bits, band=band) for i in range(0, cache.shape[0], 8192)]
+        return torch.cat([c for c, _ in parts]), torch.cat([qp for _, qp in parts])
+
+    out: Dict[str, Tuple[float, ...]] = {}
+    out["FP16"] = (triton.testing.do_bench(
+        lambda: decode_attention(q, k_cache, v_cache, table, lens, max_seq_len=L)),)
+    for label, k_bits, k_band, v_bits in MIXES[1:]:
+        if k_band and D < 2 * k_band:
+            continue
+        kc, kq = coded(k_cache, k_bits, k_band)
+        vc, vq = coded(v_cache, v_bits)
+        usual = triton.testing.do_bench(
+            lambda: decode_attention(q, kc, vc, table, lens, max_seq_len=L, k_qparams=kq, v_qparams=vq))
+        vc = vc.permute(0, 2, 3, 1).contiguous()
+        last = triton.testing.do_bench(
+            lambda: decode_attention(q, kc, vc, table, lens, max_seq_len=L, k_qparams=kq, v_qparams=vq,
+                                     v_tokens_last=True))
+        out[label] = (usual, last)
+        del kc, kq, vc, vq
+    return out
+
+
 def bench_formats(B: int, HQ: int, HK: int, D: int, L: int, layout: str = "scattered",
                   dev: str = "cuda") -> Dict[int, float]:
     """Time the kernel on the same data stored as FP16, 8-bit and 4-bit. Milliseconds keyed by bits."""
@@ -241,6 +271,8 @@ def main() -> None:
     ap.add_argument("--compare-formats", action="store_true", help="time the kernel on FP16, 8-bit and 4-bit caches")
     ap.add_argument("--compare-mixes", action="store_true",
                     help="time the kernel with K and V in different formats, including a banded 4-bit K")
+    ap.add_argument("--compare-layouts", action="store_true",
+                    help="time coded V in the usual layout against v_tokens_last")
     args = ap.parse_args()
     bits = args.kv_bits
     contexts = [int(x) for x in args.contexts.split(",")]
@@ -248,7 +280,7 @@ def main() -> None:
 
     specs = get_gpu_specs()
     peak, ceiling = specs.memory_bandwidth_gb_s, copy_bandwidth()
-    kv_name = ("K and V in mixed formats" if args.compare_mixes else
+    kv_name = ("K and V in mixed formats" if args.compare_mixes or args.compare_layouts else
                ("FP16, 8-bit and 4-bit" if args.compare_formats else FORMAT_NAMES[bits]) + " KV")
     print(f"{specs.name}  |  triton {triton.__version__}  |  {kv_name}, FP16 queries  |  "
           f"block_size {BLOCK_SIZE}  |  {args.layout} pages")
@@ -260,6 +292,16 @@ def main() -> None:
         for B in batches:
             rows = B * HK * triton.cdiv(HQ // HK, _BLOCK_G)
             print(f"\n{name}  (q_heads={HQ}, kv_heads={HK}, head_dim={D})  batch={B}")
+            if args.compare_layouts:
+                labels = [m[0] for m in MIXES[1:] if not (m[2] and D < 2 * m[2])]
+                print(f"  {'L':>7} | {'FP16 ms':>8} | "
+                      + " | ".join(f"{label + ': usual, last, gain':>30}" for label in labels))
+                for L in contexts:
+                    res = bench_layouts(B, HQ, HK, D, L, args.layout)
+                    print(f"  {L:>7} | {res['FP16'][0]:>8.4f} | " + " | ".join(
+                        f"{res[label][0]:>11.4f} {res[label][1]:>9.4f} {res[label][0] / res[label][1]:>7.2f}x"
+                        for label in labels))
+                continue
             if args.compare_mixes:
                 labels = [m[0] for m in MIXES if not (m[2] and D < 2 * m[2])]
                 print(f"  {'L':>7} | " + " ".join(f"{label:>9}" for label in labels) + "  (ms)  | "
@@ -308,7 +350,9 @@ def main() -> None:
                 print(f"  {L:>7} | {ms['ours']:>9.4f} {default_num_splits(rows, L):>4} | {ratio('torch_matmul'):>9} "
                       f"{ratio('torch_sdpa'):>8} {ratio('torch_paged'):>9} {ratio('flash_attn'):>9} | "
                       f"{bw:>6.0f} {100 * bw / peak:>5.0f}% {100 * bw / ceiling:>5.0f}%")
-    if args.compare_mixes:
+    if args.compare_layouts:
+        print("\nMilliseconds with V codes in the usual layout, with v_tokens_last, and the ratio of the two.")
+    elif args.compare_mixes:
         print("\nSpeedups are FP16 time / coded time, same kernel. K4b32 and K4b64 are 4-bit keys with the 32 or "
               "64 slowest-rotating elements kept at 8 bits.")
     elif args.compare_formats:
